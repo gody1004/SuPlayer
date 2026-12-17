@@ -168,7 +168,11 @@ public sealed class AiSubtitleSession : IDisposable
                         frontier = p;
                         // 받아쓰기는 번역보다 훨씬 빠르다. 보는 위치 뒤로 번역 안 된 줄이 쌓이면 그래픽카드를 번역에 양보
                         // 보는 위치보다 3분 넘게 앞서면 쉬어서, 게임·영상 재생과 그래픽카드를 나눠 씀
-                        while (!ct.IsCancellationRequested && (UntranslatedAhead() > 36 || p > lastPosition + LookAhead)) Thread.Sleep(250);
+                        // 게임 중엔 그래픽카드가 모자라서, 보는 위치보다 30초 넘게 앞섰고 번역 안 된 줄이 6줄 넘으면 번역이 따라올 때까지 쉼
+                        while (!ct.IsCancellationRequested &&
+                               (UntranslatedAhead() > 36 || p > lastPosition + LookAhead ||
+                                (GpuLoad.Busy && p > lastPosition + TimeSpan.FromSeconds(30) && UntranslatedAhead() > 6)))
+                            Thread.Sleep(250);
                         MarkCovered(start, p < gap.B ? p : gap.B);
                         if (DateTime.UtcNow - lastSave > TimeSpan.FromSeconds(20)) Save();
                     }, ct);
@@ -270,6 +274,7 @@ public sealed class AiSubtitleSession : IDisposable
                 announced = false;
 
                 string[] ko;
+                var watch = System.Diagnostics.Stopwatch.StartNew();
                 await translatorGate.WaitAsync(ct);
                 try
                 {
@@ -292,6 +297,7 @@ public sealed class AiSubtitleSession : IDisposable
                     else ko = await translator.TranslateAsync(batch.Select(c => c.Text).ToList(), context, ct);
                 }
                 finally { translatorGate.Release(); }
+                Log($@"{(refine ? "다듬기" : "번역")} {batch.Count}줄 {watch.Elapsed.TotalSeconds:0.0}초 (게임 {(busy ? "켜짐" : "꺼짐")}, {batch[0].Start:hh\:mm\:ss}부터, 보는 곳 {lastPosition:hh\:mm\:ss})");
                 lock (gate)
                     for (int i = 0; i < batch.Count; i++)
                     {
