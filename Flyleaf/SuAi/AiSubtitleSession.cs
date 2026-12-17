@@ -49,6 +49,35 @@ public sealed class AiSubtitleSession : IDisposable
     readonly CancellationTokenSource life = new();
 
     static AiTranslator? translator;
+    static Task? smallDownload;
+
+    /// <summary>
+    /// 게임 중이면 작은 모델(4B), 아니면 큰 모델(12B). 둘을 같이 올리면 그래픽 메모리가 더 모자라서 하나만 올린다.
+    /// 작은 모델이 아직 없으면 뒤에서 받고, 받는 동안은 큰 모델로.
+    /// </summary>
+    async Task EnsureTranslatorAsync(bool busy, CancellationToken ct)
+    {
+        if (busy && !AiTranslator.SmallModelReady && smallDownload == null)
+            smallDownload = Task.Run(async () =>
+            {
+                try { await AiTranslator.EnsureSmallModelAsync(s => Report("AI 자막: " + s), CancellationToken.None); }
+                catch (Exception e) { Log(e.ToString()); smallDownload = null; }
+            });
+        bool wantSmall = busy && AiTranslator.SmallModelReady;
+        if (!wantSmall && !AiTranslator.ModelReady)
+        {
+            Report("AI 자막: 처음 한 번 번역 모델을 받아요 (약 7GB)");
+            await AiTranslator.EnsureModelAsync(s => Report("AI 자막: " + s), ct);
+        }
+        if (translator != null && translator.IsSmall != wantSmall) { translator.Dispose(); translator = null; }
+        if (translator == null)
+        {
+            Report(wantSmall ? "AI 자막: 게임 중이라 가벼운 번역 모델로 바꾸는 중…" : "AI 자막: 번역 모델 불러오는 중…");
+            var w = System.Diagnostics.Stopwatch.StartNew();
+            translator = await Task.Run(() => wantSmall ? AiTranslator.CreateSmall() : AiTranslator.Create(), ct);
+            Log($"번역 모델 {(wantSmall ? "4B" : "12B")} 불러옴 {w.Elapsed.TotalSeconds:0.0}초");
+        }
+    }
     static readonly SemaphoreSlim translatorGate = new(1, 1);
 
     CancellationTokenSource? cts;
@@ -208,12 +237,7 @@ public sealed class AiSubtitleSession : IDisposable
             await translatorGate.WaitAsync(ct);
             try
             {
-                if (translator == null && AiTranslator.ModelReady)
-                {
-                    Report("AI 자막: 번역 모델 불러오는 중…");
-                    translator = await Task.Run(AiTranslator.Create, ct);
-                    Report("AI 자막: 번역 준비 끝");
-                }
+                if (AiTranslator.ModelReady || AiTranslator.SmallModelReady) { await EnsureTranslatorAsync(GpuLoad.Busy, ct); Report("AI 자막: 번역 준비 끝"); }
             }
             finally { translatorGate.Release(); }
         }
@@ -278,16 +302,7 @@ public sealed class AiSubtitleSession : IDisposable
                 await translatorGate.WaitAsync(ct);
                 try
                 {
-                    if (!AiTranslator.ModelReady)
-                    {
-                        Report("AI 자막: 처음 한 번 번역 모델을 받아요 (약 7GB)");
-                        await AiTranslator.EnsureModelAsync(s => Report("AI 자막: " + s), ct);
-                    }
-                    if (translator == null)
-                    {
-                        Report("AI 자막: 번역 모델 불러오는 중…");
-                        translator = await Task.Run(AiTranslator.Create, ct);
-                    }
+                    await EnsureTranslatorAsync(busy, ct);
                     if (refine)
                     {
                         List<(string, string)> draft;

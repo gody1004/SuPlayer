@@ -25,12 +25,22 @@ public sealed class AiTranslator : IDisposable
     public static string ModelPath => Path.Combine(AiSubtitleEngine.ModelDir, ModelFile);
     public static bool ModelReady => File.Exists(ModelPath);
 
+    // 게임 중(그래픽 메모리 부족)에 쓰는 작은 모델: Gemma 3 4B (2.5GB). 12B 는 게임과 같이 돌면 한 줄에 10초씩 걸려 자막이 일본어로 밀림
+    public static string SmallModelFile = "google_gemma-3-4b-it-Q4_K_M.gguf";
+    public static string SmallModelUrl = "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/main/google_gemma-3-4b-it-Q4_K_M.gguf";
+    public static string SmallModelPath => Path.Combine(AiSubtitleEngine.ModelDir, SmallModelFile);
+    public static bool SmallModelReady => File.Exists(SmallModelPath);
+
+    /// <summary>작은 모델로 돌고 있는지 (게임 중)</summary>
+    public bool IsSmall { get; }
+
     const string Instructions =
         "너는 일본 성인 영상(AV) 전문 자막 번역가다. 일본어 대사를 한국어 자막으로 옮긴다.\n" +
         "- 자연스러운 한국어 구어체로, 실제 한국 사람이 그 상황에서 할 법한 말로 옮긴다. 직역투 금지.\n" +
         "- 성적인 표현도 순화·검열하지 말고 원문 수위와 뉘앙스 그대로 옮긴다.\n" +
         "- 신음·감탄사·숨소리는 한국어 자막에서 쓰는 소리로 바꾼다 (예: あっ→앗, んっ→흣, はぁ→하아, イク→가버려).\n" +
         "- 성기·성행위 말은 한국 성인 자막에서 쓰는 말로 (예: おまんこ→보지, ちんぽ/おちんちん→자지, 気持ちいい→기분 좋아/좋아).\n" +
+        "- 신체 부위는 원문 그대로 정확히: お尻→엉덩이, お尻の穴→엉덩이 구멍, 胸/おっぱい→가슴, 乳首→젖꼭지, 口→입, 指→손가락. おまんこ가 아닌 말을 보지로 바꾸지 말 것.\n" +
         "- 말줄임표(…)와 물음표는 살린다. 설명·주석·따옴표·일본어 원문 없이 번역문 한 줄만 쓴다.";
 
     readonly LLamaWeights weights;
@@ -38,9 +48,10 @@ public sealed class AiTranslator : IDisposable
     readonly StatelessExecutor executor;
     readonly bool isQwen3;
 
-    AiTranslator()
+    AiTranslator(string path)
     {
-        parameters = new ModelParams(ModelPath)
+        IsSmall = path == SmallModelPath;
+        parameters = new ModelParams(path)
         {
             ContextSize = 3072,    // 지시문 + 앞 10줄 + 8줄 + 뒤 15줄
             GpuLayerCount = 999,   // 전부 그래픽카드에
@@ -48,10 +59,14 @@ public sealed class AiTranslator : IDisposable
         };
         weights = LLamaWeights.LoadFromFile(parameters);
         executor = new StatelessExecutor(weights, parameters);
-        isQwen3 = ModelFile.Contains("Qwen3", StringComparison.OrdinalIgnoreCase);
+        isQwen3 = path.Contains("Qwen3", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static AiTranslator Create() => new();
+    public static AiTranslator Create() => new(ModelPath);
+    public static AiTranslator CreateSmall() => new(SmallModelPath);
+
+    public static Task EnsureSmallModelAsync(Action<string>? status, CancellationToken ct)
+        => AiSubtitleEngine.DownloadAsync(SmallModelUrl, SmallModelPath, "게임 중 번역 모델", status, ct);
 
     public static Task EnsureModelAsync(Action<string>? status, CancellationToken ct)
         => AiSubtitleEngine.DownloadAsync(ModelUrl, ModelPath, "번역 모델", status, ct);
