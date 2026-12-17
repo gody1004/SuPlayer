@@ -13,7 +13,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <PlatformTarget>x64</PlatformTarget>
-	<Version>1.4.5</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+	<Version>1.5.0</Version>
   </PropertyGroup>
 
   <PropertyGroup>
@@ -33,6 +34,14 @@
     <PackageReference Include="FlyleafLib.Plugins.SubtitlesConverter" Version="1.1.0" />
     <PackageReference Include="FlyleafLib.Plugins.YTDLP" Version="2.0.1" />
     <PackageReference Include="FlyleafLib.Plugins.BitSwarm" Version="1.3.0" />
+    <!-- AI 자막 (일본어): whisper.cpp · 그래픽카드는 Vulkan(드라이버만 있으면 됨), 없으면 CPU -->
+    <PackageReference Include="Whisper.net" Version="1.9.1" />
+    <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
+    <PackageReference Include="Whisper.net.Runtime.Vulkan" Version="1.9.1" />
+    <!-- AI 한글 자막: 일본어 → 한국어 번역 (llama.cpp · Vulkan, 없으면 CPU) -->
+    <PackageReference Include="LLamaSharp" Version="0.30.0" />
+    <PackageReference Include="LLamaSharp.Backend.Vulkan.Windows" Version="0.30.0" />
+    <PackageReference Include="LLamaSharp.Backend.Cpu" Version="0.30.0" />
   </ItemGroup>
 
   <ItemGroup>

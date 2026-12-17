@@ -167,8 +167,24 @@ public partial class FlyleafME
         ObserveTextRenderer(player?.Renderer);
         subtitleText.VideoViewport = overlayRenderer is { } renderer && player?.Video.Stream is { } stream
             ? renderer.GetVideoViewport(stream) : Rect.Empty;
-        subtitleText.Text = player?.Subtitles is { Enabled: true, IsOpened: true } subtitles ? subtitles.SubsText ?? "" : "";
+        subtitleText.Text = extraSubtitleText != null ? extraSubtitleText
+            : player?.Subtitles is { Enabled: true, IsOpened: true } subtitles ? subtitles.SubsText ?? "" : "";
         UpdateSubtitleBarObservation();
+    }
+
+    string? extraSubtitleText;
+    /// <summary>
+    /// Su플레이어: 플레이어 자막 대신 띄울 글자 (AI 자막). null 이면 원래 자막을 보여 준다.
+    /// </summary>
+    public string? ExtraSubtitleText
+    {
+        get => extraSubtitleText;
+        set
+        {
+            if (extraSubtitleText == value) return;
+            extraSubtitleText = value;
+            QueueSubtitleText();
+        }
     }
 
     void UpdateSubtitleBarObservation()

@@ -49,6 +49,9 @@ public partial class MainWindow
         bool canPlay = player.CanPlay;
         menu.Items.Add(Item("", "자막 사용", canPlay ? () => player.Subtitles.Toggle() : null, selected: player.Subtitles.Enabled, indent: true));
         menu.Items.Add(Item("", "자막 불러오기…", player.Video.IsOpened ? LoadSubtitleFile : null, indent: true));
+        var ai = Item("", AiMenuLabel(), ToggleAiSubtitles, selected: Settings.AiSubtitles, indent: true);
+        ai.ToolTip = "일본어 영상의 말소리를 AI(anime-whisper)가 받아쓰고, 내 컴퓨터의 번역 AI가 한국어로 옮겨 자막으로 띄워요. 인터넷 없이 돌고, 켜 두면 다음 영상에도 적용돼요.";
+        menu.Items.Add(ai);
 
         menu.Items.Add(Divider());
 

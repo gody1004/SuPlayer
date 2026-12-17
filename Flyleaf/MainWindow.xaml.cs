@@ -248,6 +248,7 @@ public partial class MainWindow : Window
         InitializeSuAudioOutput(); // 제목줄에 스피커/헤드셋 표시
         InitializeSuBarDrag(); // 아래 재생바 빈 곳을 끌어 창 이동
         InitializeSuAutoClose(); // 멈춘 채 정한 시간이 지나면 자동으로 끄기
+        InitializeSuAiSubs();    // AI 자막 (일본어)
         MediaElement.SuCompactMenu = true; // 오른쪽 클릭 메뉴를 간단하게
         suGestures = SuMouseGestures.Attach(MediaElement); // 팟플레이어식 마우스 동작 + 끌어서 이동
         suGestures.SeekDragChanged += () =>

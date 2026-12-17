@@ -15,6 +15,7 @@ public partial class MainWindow
     sealed class SuSettings
     {
         public int AutoCloseMinutes { get; set; } = 1; // 0 = 끔
+        public bool AiSubtitles { get; set; }          // AI 자막 (일본어) 켜 둠
     }
 
     static readonly int[] AutoCloseChoices = [0, 1, 3, 5, 10, 30, 60];

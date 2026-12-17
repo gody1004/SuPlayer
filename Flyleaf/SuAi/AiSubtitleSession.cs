@@ -1,0 +1,408 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Flyleaf.SuAi;
+
+/// <summary>
+/// 영상 하나의 AI 자막. 보는 위치부터 앞쪽으로 만들어 가고, 끝까지 가면 처음부터 남은 곳을 채운다.
+/// 멀리 건너뛰면 그 위치부터 다시 만든다. 만든 자막은 캐시에 저장해서 다음에 열면 바로 쓴다.
+/// </summary>
+public sealed class AiSubtitleSession : IDisposable
+{
+    public string Input { get; }
+    public TimeSpan Duration { get; }
+    public bool Done { get; private set; }
+
+    /// <summary>진행 안내 (다른 스레드에서 불림)</summary>
+    event Action<string>? status;
+    public event Action<string>? Status { add => status += value; remove => status -= value; }
+
+    /// <summary>진행 기록 (%LOCALAPPDATA%\SuPlayer\AI\ai.log) — 문제 생겼을 때 볼 수 있게</summary>
+    public static void Log(string line)
+    {
+        try
+        {
+            Directory.CreateDirectory(AiSubtitleEngine.ModelDir);
+            var path = Path.Combine(AiSubtitleEngine.ModelDir, "ai.log");
+            if (File.Exists(path) && new FileInfo(path).Length > 1_000_000) File.Delete(path);
+            File.AppendAllText(path, $"{DateTime.Now:MM-dd HH:mm:ss} {line}\r\n");
+        }
+        catch { }
+    }
+
+    void Report(string message) { Log(Path.GetFileName(Input) + ": " + message); status?.Invoke(message); }
+
+    readonly object gate = new();
+    readonly List<AiCue> cues = new();                         // 시작 시각 순
+    readonly List<(TimeSpan A, TimeSpan B)> covered = new();   // 만든 구간 (겹치지 않게 합쳐 둠)
+    readonly Dictionary<long, string> korean = new();          // 시작 시각(Ticks) → 한국어 번역
+    TimeSpan lastPosition;
+    Task? translateWorker;
+    readonly CancellationTokenSource life = new();
+
+    static AiTranslator? translator;
+    static readonly SemaphoreSlim translatorGate = new(1, 1);
+
+    CancellationTokenSource? cts;
+    Task? worker;
+    TimeSpan workFrom, frontier;
+    DateTime lastSave = DateTime.UtcNow, retryAfter;
+    bool disposed;
+
+    // 엔진(모델)은 무거워서 하나만 띄워 두고 여러 영상이 차례로 쓴다
+    static AiSubtitleEngine? engine;
+    static readonly SemaphoreSlim engineGate = new(1, 1);
+
+    public AiSubtitleSession(string input, TimeSpan duration)
+    {
+        Input = input;
+        Duration = duration;
+        Load();
+    }
+
+    // ───────── 보여 주기 ─────────
+
+    /// <summary>t 에 띄울 자막 (없으면 null)</summary>
+    public string? TextAt(TimeSpan t)
+    {
+        lock (gate)
+        {
+            int lo = 0, hi = cues.Count - 1, found = -1;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) / 2;
+                if (cues[mid].Start <= t) { found = mid; lo = mid + 1; } else hi = mid - 1;
+            }
+            if (found < 0) return null;
+            var c = cues[found];
+            // 짧은 말도 읽을 수 있게 조금 더 띄워 둔다 (다음 줄이 나오기 전까지)
+            var until = c.End + TimeSpan.FromMilliseconds(700);
+            if (found + 1 < cues.Count && cues[found + 1].Start < until) until = cues[found + 1].Start;
+            if (t > until) return null;
+            return korean.TryGetValue(c.Start.Ticks, out var ko) ? ko : null;   // 번역 전이면 아직 안 띄움
+        }
+    }
+
+    /// <summary>만든 비율 (0~1)</summary>
+    public double Progress
+    {
+        get
+        {
+            if (Duration <= TimeSpan.Zero) return Done ? 1 : 0;
+            lock (gate) return Math.Min(1, covered.Sum(c => (c.B - c.A).TotalSeconds) / Duration.TotalSeconds);
+        }
+    }
+
+    public int CueCount { get { lock (gate) return cues.Count; } }
+    public int TranslatedCount { get { lock (gate) return korean.Count; } }
+
+    // ───────── 만들기 ─────────
+
+    /// <summary>재생 위치를 알려 준다. 만드는 곳과 멀리 떨어졌으면 그 위치부터 다시 만든다.</summary>
+    public void EnsureWorking(TimeSpan position)
+    {
+        if (disposed) return;
+        lastPosition = position;
+        translateWorker ??= Task.Run(() => TranslateLoop(life.Token));
+        if (Done) return;
+        bool running = worker is { IsCompleted: false };
+        if (running)
+        {
+            var (from, front) = (workFrom, frontier);
+            if (position >= from - TimeSpan.FromSeconds(3) && position <= front + TimeSpan.FromSeconds(120)) return;
+            if (IsCovered(position)) return;   // 이미 만든 곳을 보는 중이면 하던 것 계속
+        }
+        else if (DateTime.UtcNow < retryAfter) return;   // 실패했으면 잠시 쉬었다가
+        Restart(position);
+    }
+
+    void Restart(TimeSpan position)
+    {
+        cts?.Cancel();
+        var previous = worker;
+        var token = (cts = new CancellationTokenSource()).Token;
+        workFrom = frontier = position;
+        worker = Task.Run(async () =>
+        {
+            if (previous != null) try { await previous; } catch { }
+            await Run(position, token);
+        });
+    }
+
+    async Task Run(TimeSpan position, CancellationToken ct)
+    {
+        try
+        {
+            await engineGate.WaitAsync(ct);
+            try
+            {
+                if (!AiSubtitleEngine.ModelsReady)
+                {
+                    Report("AI 자막: 처음 한 번 모델을 받아요 (약 1.5GB)");
+                    await AiSubtitleEngine.EnsureModelsAsync(s => Report("AI 자막: " + s), ct);
+                }
+                if (engine == null)
+                {
+                    Report("AI 자막: 모델 불러오는 중…");
+                    engine = await Task.Run(AiSubtitleEngine.Create, ct);
+                }
+                Report("AI 자막 만드는 중…");
+
+                var pos = position;
+                while (NextGap(pos) is { } gap)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    workFrom = frontier = gap.A;
+                    var start = gap.A;
+                    await engine.TranscribeAsync(Input, gap.A, gap.B, AddCue, p =>
+                    {
+                        frontier = p;
+                        // 받아쓰기는 번역보다 훨씬 빠르다. 보는 위치 뒤로 번역 안 된 줄이 쌓이면 그래픽카드를 번역에 양보
+                        while (!ct.IsCancellationRequested && UntranslatedAhead() > 24) Thread.Sleep(250);
+                        MarkCovered(start, p < gap.B ? p : gap.B);
+                        if (DateTime.UtcNow - lastSave > TimeSpan.FromSeconds(20)) Save();
+                    }, ct);
+                    MarkCovered(gap.A, gap.B);
+                    pos = gap.B;
+                }
+                Done = true;
+                Save();
+                // 받아쓰기가 끝났으면 그래픽 메모리를 번역에 양보
+                engine?.Dispose();
+                engine = null;
+            }
+            finally { engineGate.Release(); }
+        }
+        catch (OperationCanceledException) { Save(); }
+        catch (Exception e)
+        {
+            retryAfter = DateTime.UtcNow + TimeSpan.FromSeconds(60);
+            Save();
+            Log(e.ToString()); Report("AI 자막을 만들 수 없어요: " + e.Message);
+        }
+    }
+
+    // ───────── 번역 ─────────
+
+    /// <summary>받아쓴 일본어 줄을 보는 위치에 가까운 것부터 한국어로 옮긴다</summary>
+    async Task TranslateLoop(CancellationToken ct)
+    {
+        bool announced = false;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                AiCue? next; List<AiCue> batch; List<(string, string)> before;
+                lock (gate)
+                {
+                    var pos = lastPosition - TimeSpan.FromSeconds(5);
+                    var pending = cues.Where(c => !korean.ContainsKey(c.Start.Ticks)).ToList();
+                    next = pending.FirstOrDefault(c => c.Start >= pos) ?? pending.FirstOrDefault();
+                    // 보는 위치에서 가까운 줄부터 이어지는 8줄을 한 번에
+                    batch = next == null ? new() : pending.Where(c => c.Start >= next.Start).Take(8).ToList();
+                    before = next == null ? new() : cues.Where(c => c.Start < next.Start && korean.ContainsKey(c.Start.Ticks))
+                        .TakeLast(3).Select(c => (c.Text, korean[c.Start.Ticks])).ToList();
+                }
+                if (next == null)
+                {
+                    if (Done && !announced)
+                    {
+                        announced = true;
+                        Save(); WriteSrt();
+                        Report($"AI 한글 자막을 다 만들었어요 ({CueCount}줄)");
+                    }
+                    await Task.Delay(300, ct);
+                    continue;
+                }
+                announced = false;
+
+                string[] ko;
+                await translatorGate.WaitAsync(ct);
+                try
+                {
+                    if (!AiTranslator.ModelReady)
+                    {
+                        Report("AI 자막: 처음 한 번 번역 모델을 받아요 (약 7GB)");
+                        await AiTranslator.EnsureModelAsync(s => Report("AI 자막: " + s), ct);
+                    }
+                    if (translator == null)
+                    {
+                        Report("AI 자막: 번역 모델 불러오는 중…");
+                        translator = await Task.Run(AiTranslator.Create, ct);
+                    }
+                    ko = await translator.TranslateAsync(batch.Select(c => c.Text).ToList(), before, ct);
+                }
+                finally { translatorGate.Release(); }
+                lock (gate)
+                    for (int i = 0; i < batch.Count; i++)
+                        if (cues.Contains(batch[i])) korean[batch[i].Start.Ticks] = ko[i];   // 그새 다시 받아쓴 줄은 건너뜀
+                if (DateTime.UtcNow - lastSave > TimeSpan.FromSeconds(20)) Save();
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception e)
+            {
+                Log(e.ToString());
+                Report("AI 자막을 번역할 수 없어요: " + e.Message);
+                try { await Task.Delay(60_000, ct); } catch { return; }
+            }
+        }
+    }
+
+    void AddCue(AiCue cue)
+    {
+        lock (gate)
+        {
+            // 이미 있는 줄과 거의 같은 시각이면 바꿔 끼운다 (구간 경계에서 겹칠 때)
+            foreach (var old in cues.Where(c => Math.Abs((c.Start - cue.Start).TotalSeconds) < 0.3)) korean.Remove(old.Start.Ticks);
+            cues.RemoveAll(c => Math.Abs((c.Start - cue.Start).TotalSeconds) < 0.3);
+            int i = cues.FindIndex(c => c.Start > cue.Start);
+            if (i < 0) cues.Add(cue); else cues.Insert(i, cue);
+        }
+    }
+
+    int UntranslatedAhead()
+    {
+        lock (gate)
+        {
+            var pos = lastPosition - TimeSpan.FromSeconds(5);
+            return cues.Count(c => c.Start >= pos && !korean.ContainsKey(c.Start.Ticks));
+        }
+    }
+
+    bool IsCovered(TimeSpan t) { lock (gate) return covered.Any(c => t >= c.A && t < c.B); }
+
+    /// <summary>pos 부터 앞쪽으로 아직 안 만든 첫 구간 (끝까지 없으면 처음부터 다시 찾음)</summary>
+    (TimeSpan A, TimeSpan B)? NextGap(TimeSpan pos)
+    {
+        var end = Duration > TimeSpan.Zero ? Duration : TimeSpan.MaxValue;
+        var tail = TimeSpan.FromSeconds(1);
+        lock (gate)
+        {
+            for (int pass = 0; pass < 2; pass++)
+            {
+                var p = pass == 0 ? pos : TimeSpan.Zero;
+                foreach (var c in covered) if (p >= c.A && p < c.B) p = c.B;
+                if (p < end - tail)
+                {
+                    var next = covered.Where(c => c.A > p).Select(c => c.A).DefaultIfEmpty(end).Min();
+                    if (next - p > tail) return (p, next);
+                }
+            }
+        }
+        return null;
+    }
+
+    void MarkCovered(TimeSpan a, TimeSpan b)
+    {
+        if (b <= a) return;
+        lock (gate)
+        {
+            covered.Add((a, b));
+            covered.Sort((x, y) => x.A.CompareTo(y.A));
+            var merged = new List<(TimeSpan A, TimeSpan B)>();
+            foreach (var c in covered)
+            {
+                if (merged.Count > 0 && c.A <= merged[^1].B + TimeSpan.FromMilliseconds(50))
+                    merged[^1] = (merged[^1].A, c.B > merged[^1].B ? c.B : merged[^1].B);
+                else merged.Add(c);
+            }
+            covered.Clear();
+            covered.AddRange(merged);
+        }
+    }
+
+    // ───────── 저장 ─────────
+
+    static string CacheDir => Path.Combine(AiSubtitleEngine.ModelDir, "subs");
+
+    string CacheKey()
+    {
+        var fi = new FileInfo(Input);
+        var key = Input.ToLowerInvariant() + "|" + (fi.Exists ? fi.Length + "|" + fi.LastWriteTimeUtc.Ticks : "");
+        return Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(key)))[..16].ToLowerInvariant();
+    }
+
+    string CachePath => Path.Combine(CacheDir, CacheKey() + ".json");
+    public string SrtPath => Path.Combine(CacheDir, Path.GetFileNameWithoutExtension(Input) + " [" + CacheKey()[..6] + "].ko.srt");
+
+    sealed class CacheFile
+    {
+        public string Input { get; set; } = "";
+        public bool Done { get; set; }
+        public List<long[]> Covered { get; set; } = new();
+        public List<CacheCue> Cues { get; set; } = new();
+    }
+    sealed class CacheCue { public long S { get; set; } public long E { get; set; } public string T { get; set; } = ""; public string? K { get; set; } }
+
+    void Load()
+    {
+        try
+        {
+            if (!File.Exists(CachePath)) return;
+            var c = JsonSerializer.Deserialize<CacheFile>(File.ReadAllText(CachePath));
+            if (c == null) return;
+            lock (gate)
+            {
+                cues.AddRange(c.Cues.Select(x => new AiCue(TimeSpan.FromTicks(x.S), TimeSpan.FromTicks(x.E), x.T)).OrderBy(x => x.Start));
+                foreach (var x in c.Cues) if (!string.IsNullOrEmpty(x.K)) korean[x.S] = x.K;
+                covered.AddRange(c.Covered.Where(x => x.Length == 2).Select(x => (TimeSpan.FromTicks(x[0]), TimeSpan.FromTicks(x[1]))));
+            }
+            Done = c.Done;
+        }
+        catch { }
+    }
+
+    void Save()
+    {
+        lastSave = DateTime.UtcNow;
+        try
+        {
+            CacheFile c;
+            lock (gate)
+                c = new CacheFile
+                {
+                    Input = Input, Done = Done,
+                    Covered = covered.Select(x => new[] { x.A.Ticks, x.B.Ticks }).ToList(),
+                    Cues = cues.Select(x => new CacheCue { S = x.Start.Ticks, E = x.End.Ticks, T = x.Text, K = korean.GetValueOrDefault(x.Start.Ticks) }).ToList(),
+                };
+            Directory.CreateDirectory(CacheDir);
+            var tmp = CachePath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(c));
+            File.Move(tmp, CachePath, true);
+        }
+        catch { }
+    }
+
+    /// <summary>다 만들면 다른 플레이어에서도 쓸 수 있게 .srt 로도 남긴다</summary>
+    void WriteSrt()
+    {
+        try
+        {
+            var sb = new StringBuilder();
+            lock (gate)
+                for (int i = 0; i < cues.Count; i++)
+                    sb.Append(i + 1).Append("\r\n")
+                      .Append(Srt(cues[i].Start)).Append(" --> ").Append(Srt(cues[i].End)).Append("\r\n")
+                      .Append(korean.GetValueOrDefault(cues[i].Start.Ticks) ?? cues[i].Text).Append("\r\n\r\n");
+            File.WriteAllText(SrtPath, sb.ToString(), new UTF8Encoding(true));
+        }
+        catch { }
+        static string Srt(TimeSpan t) => $"{(int)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00},{t.Milliseconds:000}";
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        life.Cancel();
+        cts?.Cancel();
+        Save();
+    }
+}
