@@ -226,6 +226,10 @@ public sealed class AiSubtitleSession : IDisposable
                 {
                     var pos = lastPosition - TimeSpan.FromSeconds(5);
                     var end = lastPosition + LookAhead;
+                    // 신음·숨소리만 있는 줄은 번역 AI 없이 바로 한글 소리로
+                    foreach (var c in cues)
+                        if (!korean.ContainsKey(c.Start.Ticks) && Interjection.TryConvert(c.Text, out var sound))
+                        { korean[c.Start.Ticks] = sound; refined.Add(c.Start.Ticks); }
                     var pending = cues.Where(c => !korean.ContainsKey(c.Start.Ticks)).ToList();
                     allDone = pending.Count == 0 && refined.Count >= cues.Count;
                     // 1) 아직 번역 안 된 줄 (보는 위치에서 가까운 것부터 8줄)
