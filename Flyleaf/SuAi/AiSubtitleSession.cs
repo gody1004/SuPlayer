@@ -43,6 +43,7 @@ public sealed class AiSubtitleSession : IDisposable
     readonly List<AiCue> cues = new();                         // 시작 시각 순
     readonly List<(TimeSpan A, TimeSpan B)> covered = new();   // 만든 구간 (겹치지 않게 합쳐 둠)
     readonly Dictionary<long, string> korean = new();          // 시작 시각(Ticks) → 한국어 번역
+    readonly HashSet<long> refined = new();                    // 한 번 더 다듬은 줄
     TimeSpan lastPosition;
     Task? translateWorker;
     readonly CancellationTokenSource life = new();
@@ -218,19 +219,40 @@ public sealed class AiSubtitleSession : IDisposable
         {
             try
             {
-                AiCue? next; List<AiCue> batch; List<(string, string)> before; bool allDone;
+                bool busy = GpuLoad.Busy;   // 게임 중이면 문맥을 줄이고 다듬기는 쉼
+                int beforeN = busy ? 3 : 10, afterN = busy ? 5 : 15;
+                List<AiCue> batch; AiTranslator.Context context; bool refine = false, allDone;
                 lock (gate)
                 {
                     var pos = lastPosition - TimeSpan.FromSeconds(5);
+                    var end = lastPosition + LookAhead;
                     var pending = cues.Where(c => !korean.ContainsKey(c.Start.Ticks)).ToList();
-                    allDone = pending.Count == 0;
-                    next = pending.FirstOrDefault(c => c.Start >= pos && c.Start <= lastPosition + LookAhead);   // 보는 곳 근처만 (나머지는 볼 때 함)
-                    // 보는 위치에서 가까운 줄부터 이어지는 8줄을 한 번에
+                    allDone = pending.Count == 0 && refined.Count >= cues.Count;
+                    // 1) 아직 번역 안 된 줄 (보는 위치에서 가까운 것부터 8줄)
+                    var next = pending.FirstOrDefault(c => c.Start >= pos && c.Start <= end);
                     batch = next == null ? new() : pending.Where(c => c.Start >= next.Start).Take(8).ToList();
-                    before = next == null ? new() : cues.Where(c => c.Start < next.Start && korean.ContainsKey(c.Start.Ticks))
-                        .TakeLast(3).Select(c => (c.Text, korean[c.Start.Ticks])).ToList();
+                    // 2) 다 번역돼 있으면, 뒤 문맥까지 갖춰진 줄을 한 번 더 다듬기
+                    if (batch.Count == 0 && !busy)
+                    {
+                        var todo = cues.Where(c => c.Start >= pos && c.Start <= end && korean.ContainsKey(c.Start.Ticks) && !refined.Contains(c.Start.Ticks)).Take(8).ToList();
+                        if (todo.Count > 0)
+                        {
+                            int lastIdx = cues.IndexOf(todo[^1]);
+                            bool contextReady = Done || cues.Count - 1 - lastIdx >= 5;   // 뒤 대사가 아직 없으면 기다림
+                            if (contextReady) { batch = todo; refine = true; }
+                        }
+                    }
+                    if (batch.Count > 0)
+                    {
+                        var first = batch[0].Start; var last = batch[^1].Start;
+                        var before = cues.Where(c => c.Start < first && korean.ContainsKey(c.Start.Ticks)).TakeLast(beforeN)
+                            .Select(c => (c.Text, korean[c.Start.Ticks])).ToList();
+                        var after = cues.Where(c => c.Start > last).Take(afterN).Select(c => c.Text).ToList();
+                        context = new AiTranslator.Context(before, after, Names);
+                    }
+                    else context = new AiTranslator.Context([], [], Names);
                 }
-                if (next == null)
+                if (batch.Count == 0)
                 {
                     if (Done && allDone && !announced)
                     {
@@ -257,12 +279,24 @@ public sealed class AiSubtitleSession : IDisposable
                         Report("AI 자막: 번역 모델 불러오는 중…");
                         translator = await Task.Run(AiTranslator.Create, ct);
                     }
-                    ko = await translator.TranslateAsync(batch.Select(c => c.Text).ToList(), before, ct);
+                    if (refine)
+                    {
+                        List<(string, string)> draft;
+                        lock (gate) draft = batch.Select(c => (c.Text, korean.GetValueOrDefault(c.Start.Ticks) ?? "")).ToList();
+                        ko = await translator.RefineAsync(draft, context, ct);
+                    }
+                    else ko = await translator.TranslateAsync(batch.Select(c => c.Text).ToList(), context, ct);
                 }
                 finally { translatorGate.Release(); }
                 lock (gate)
                     for (int i = 0; i < batch.Count; i++)
-                        if (cues.Contains(batch[i])) korean[batch[i].Start.Ticks] = ko[i];   // 그새 다시 받아쓴 줄은 건너뜀
+                    {
+                        if (!cues.Contains(batch[i])) continue;   // 그새 다시 받아쓴 줄은 건너뜀
+                        long key = batch[i].Start.Ticks;
+                        if (ko[i].Length > 0) korean[key] = ko[i];
+                        else if (!korean.ContainsKey(key)) korean[key] = "";
+                        if (refine) refined.Add(key);
+                    }
                 if (DateTime.UtcNow - lastSave > TimeSpan.FromSeconds(20)) Save();
             }
             catch (OperationCanceledException) { return; }
@@ -275,12 +309,29 @@ public sealed class AiSubtitleSession : IDisposable
         }
     }
 
+    /// <summary>
+    /// 번역에 같이 넘길 출연자·제목 힌트. 품번·날짜·화질 같은 건 빼고 파일 이름과 폴더 이름을 넘긴다.
+    /// </summary>
+    string Names
+    {
+        get
+        {
+            var name = Path.GetFileNameWithoutExtension(Input);
+            name = System.Text.RegularExpressions.Regex.Replace(name, @"^[A-Za-z]{2,6}-?\d{2,5}\s*", "");
+            name = System.Text.RegularExpressions.Regex.Replace(name, @"\(\d{2}\.\d{2}\.\d{2}\)|\b\d{3,4}[pP]\b|\[[^\]]*\]", "").Trim(' ', ',', '.', '-');
+            var folder = Path.GetFileName(Path.GetDirectoryName(Input) ?? "");
+            var parts = new List<string>();
+            if (name.Length > 0) parts.Add("파일 이름: " + name);
+            if (folder.Length > 0 && folder.Length < 40) parts.Add("폴더 이름: " + folder);
+            return string.Join("\n", parts);
+        }
+    }
     void AddCue(AiCue cue)
     {
         lock (gate)
         {
             // 이미 있는 줄과 거의 같은 시각이면 바꿔 끼운다 (구간 경계에서 겹칠 때)
-            foreach (var old in cues.Where(c => Math.Abs((c.Start - cue.Start).TotalSeconds) < 0.3)) korean.Remove(old.Start.Ticks);
+            foreach (var old in cues.Where(c => Math.Abs((c.Start - cue.Start).TotalSeconds) < 0.3)) { korean.Remove(old.Start.Ticks); refined.Remove(old.Start.Ticks); }
             cues.RemoveAll(c => Math.Abs((c.Start - cue.Start).TotalSeconds) < 0.3);
             int i = cues.FindIndex(c => c.Start > cue.Start);
             if (i < 0) cues.Add(cue); else cues.Insert(i, cue);
@@ -362,7 +413,7 @@ public sealed class AiSubtitleSession : IDisposable
         public List<long[]> Covered { get; set; } = new();
         public List<CacheCue> Cues { get; set; } = new();
     }
-    sealed class CacheCue { public long S { get; set; } public long E { get; set; } public string T { get; set; } = ""; public string? K { get; set; } }
+    sealed class CacheCue { public long S { get; set; } public long E { get; set; } public string T { get; set; } = ""; public string? K { get; set; } public bool R { get; set; } }
 
     void Load()
     {
@@ -374,7 +425,7 @@ public sealed class AiSubtitleSession : IDisposable
             lock (gate)
             {
                 cues.AddRange(c.Cues.Select(x => new AiCue(TimeSpan.FromTicks(x.S), TimeSpan.FromTicks(x.E), x.T)).OrderBy(x => x.Start));
-                foreach (var x in c.Cues) if (!string.IsNullOrEmpty(x.K)) korean[x.S] = x.K;
+                foreach (var x in c.Cues) { if (!string.IsNullOrEmpty(x.K)) korean[x.S] = x.K; if (x.R) refined.Add(x.S); }
                 covered.AddRange(c.Covered.Where(x => x.Length == 2).Select(x => (TimeSpan.FromTicks(x[0]), TimeSpan.FromTicks(x[1]))));
             }
             Done = c.Done;
@@ -393,7 +444,7 @@ public sealed class AiSubtitleSession : IDisposable
                 {
                     Input = Input, Done = Done,
                     Covered = covered.Select(x => new[] { x.A.Ticks, x.B.Ticks }).ToList(),
-                    Cues = cues.Select(x => new CacheCue { S = x.Start.Ticks, E = x.End.Ticks, T = x.Text, K = korean.GetValueOrDefault(x.Start.Ticks) }).ToList(),
+                    Cues = cues.Select(x => new CacheCue { S = x.Start.Ticks, E = x.End.Ticks, T = x.Text, K = korean.GetValueOrDefault(x.Start.Ticks), R = refined.Contains(x.Start.Ticks) }).ToList(),
                 };
             Directory.CreateDirectory(CacheDir);
             var tmp = CachePath + ".tmp";

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -65,7 +65,7 @@ public sealed class AiSubtitleEngine : IDisposable
     }
 
     readonly WhisperFactory factory;
-    readonly WhisperProcessor whisper;
+    readonly WhisperProcessor whisper, whisperBeam;
     readonly WhisperVadFactory vadFactory;
     readonly WhisperVadProcessor vad;
 
@@ -80,6 +80,15 @@ public sealed class AiSubtitleEngine : IDisposable
             .WithTemperature(0f)
             .Build();
         DisableTimestamps(whisper);
+        // 정밀 모드: 후보 5개를 놓고 비교 (잘못 듣거나 지어내는 말이 줄어듦, 2~3배 느리지만 재생보다 훨씬 빠름)
+        whisperBeam = factory.CreateBuilder()
+            .WithLanguage("ja")
+            .WithNoContext()
+            .WithSingleSegment()
+            .WithTemperature(0f)
+            .WithBeamSearchSamplingStrategy(b => b.WithBeamSize(5))
+            .Build();
+        DisableTimestamps(whisperBeam);
         vadFactory = WhisperVadFactory.FromPath(VadModelPath);
         vad = vadFactory.CreateBuilder()
             .WithThreshold(0.45f)
@@ -173,7 +182,8 @@ public sealed class AiSubtitleEngine : IDisposable
     async Task<string> Recognize(ReadOnlyMemory<float> samples, CancellationToken ct)
     {
         var sb = new StringBuilder();
-        await foreach (var r in whisper.ProcessAsync(samples, ct))
+        var processor = GpuLoad.Busy ? whisper : whisperBeam;   // 게임 중엔 빠른 모드
+        await foreach (var r in processor.ProcessAsync(samples, ct))
             sb.Append(r.Text);
         var text = sb.ToString().Trim();
         foreach (var h in Hallucinations) if (text.Contains(h)) return "";
@@ -186,6 +196,7 @@ public sealed class AiSubtitleEngine : IDisposable
         vad.Dispose();
         vadFactory.Dispose();
         whisper.Dispose();
+        whisperBeam.Dispose();
         factory.Dispose();
     }
 }

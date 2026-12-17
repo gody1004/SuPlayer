@@ -42,7 +42,7 @@ public sealed class AiTranslator : IDisposable
     {
         parameters = new ModelParams(ModelPath)
         {
-            ContextSize = 1536,    // 지시문 + 앞 대사 + 8줄이면 충분 (그래픽 메모리 아낌)
+            ContextSize = 3072,    // 지시문 + 앞 10줄 + 8줄 + 뒤 15줄
             GpuLayerCount = 999,   // 전부 그래픽카드에
             BatchSize = 512,
         };
@@ -56,64 +56,117 @@ public sealed class AiTranslator : IDisposable
     public static Task EnsureModelAsync(Action<string>? status, CancellationToken ct)
         => AiSubtitleEngine.DownloadAsync(ModelUrl, ModelPath, "번역 모델", status, ct);
 
-    /// <summary>ja 한 줄을 한국어로. before = 바로 앞 대사들 (일본어, 한국어)</summary>
-    public async Task<string> TranslateAsync(string ja, IReadOnlyList<(string Ja, string Ko)> before, CancellationToken ct)
-        => (await TranslateAsync(new[] { ja }, before, ct))[0];
+    /// <summary>번역할 때 같이 보여 주는 것들</summary>
+    public sealed record Context(
+        IReadOnlyList<(string Ja, string Ko)> Before,   // 바로 앞 대사 (이미 번역됨)
+        IReadOnlyList<string> After,                    // 바로 뒤 대사 (일본어, 흐름 파악용)
+        string? Names);                                 // 출연자 이름 (파일 이름에서)
 
     /// <summary>
     /// 여러 줄을 한 번에 옮긴다 (한 줄씩 부르면 매번 준비 시간이 들어 느리고, 흐름도 덜 이어짐).
     /// 번호가 안 맞게 나오면 한 줄씩 다시 한다.
     /// </summary>
-    public async Task<string[]> TranslateAsync(IReadOnlyList<string> lines, IReadOnlyList<(string Ja, string Ko)> before, CancellationToken ct)
+    public async Task<string[]> TranslateAsync(IReadOnlyList<string> lines, Context ctx, CancellationToken ct)
     {
         var user = new StringBuilder();
         user.Append(Instructions).Append("\n\n");
-        if (before.Count > 0)
-        {
-            user.Append("[바로 앞 대사 (참고만, 번역하지 말 것)]\n");
-            foreach (var (j, k) in before) user.Append(j).Append(" => ").Append(k).Append('\n');
-            user.Append('\n');
-        }
+        AppendContext(user, ctx, beforeLabel: "[바로 앞 대사 (이미 번역됨, 말투·호칭을 이어 갈 것)]");
         user.Append("[번역할 대사 ").Append(lines.Count).Append("줄]\n");
         for (int i = 0; i < lines.Count; i++) user.Append(i + 1).Append(". ").Append(lines[i]).Append('\n');
-        user.Append("\n같은 번호로 ").Append(lines.Count).Append("줄을 \"번호. 한국어\" 형식으로만 써라.");
-        if (isQwen3) user.Append(" /no_think");
+        AppendAfter(user, ctx);
+        user.Append("\n앞뒤 흐름(누가 누구에게 하는 말인지, 존댓말·반말)을 맞춰서, 같은 번호로 ").Append(lines.Count).Append("줄을 \"번호. 한국어\" 형식으로만 써라.");
 
+        var result = Parse(await RunAsync(user.ToString(), 40 + lines.Sum(l => Math.Max(24, l.Length * 3)), ct), lines.Count);
+        if (lines.Count > 1 && result.Any(string.IsNullOrEmpty))
+        {
+            // 형식이 깨졌으면 빠진 줄만 한 줄씩
+            for (int i = 0; i < lines.Count; i++)
+                if (string.IsNullOrEmpty(result[i])) result[i] = (await TranslateAsync(new[] { lines[i] }, ctx, ct))[0];
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// 먼저 만든 번역을 앞뒤 문맥을 보고 한 번 더 다듬는다 (오역·어색한 직역·남은 일본어·앞뒤 안 맞는 호칭).
+    /// 형식이 깨지면 원래 번역을 그대로 둔다.
+    /// </summary>
+    public async Task<string[]> RefineAsync(IReadOnlyList<(string Ja, string Ko)> lines, Context ctx, CancellationToken ct)
+    {
+        var user = new StringBuilder();
+        user.Append(Instructions).Append("\n\n");
+        AppendContext(user, ctx, beforeLabel: "[바로 앞 대사]");
+        user.Append("[검수할 대사 ").Append(lines.Count).Append("줄: 일본어 => 초벌 번역]\n");
+        for (int i = 0; i < lines.Count; i++) user.Append(i + 1).Append(". ").Append(lines[i].Ja).Append(" => ").Append(lines[i].Ko).Append('\n');
+        AppendAfter(user, ctx);
+        user.Append("\n너는 검수자다. 초벌 번역에서 오역, 어색한 직역, 남은 일본어, 앞뒤와 안 맞는 말투·호칭을 고쳐라. ")
+            .Append("고칠 게 없으면 초벌 그대로 쓴다. 같은 번호로 ").Append(lines.Count).Append("줄을 \"번호. 한국어\" 형식으로만 써라.");
+
+        var result = Parse(await RunAsync(user.ToString(), 40 + lines.Sum(l => Math.Max(24, l.Ja.Length * 3)), ct), lines.Count);
+        return result.Select((r, i) => string.IsNullOrEmpty(r) ? lines[i].Ko : r).ToArray();
+    }
+
+    static void AppendContext(StringBuilder user, Context ctx, string beforeLabel)
+    {
+        if (!string.IsNullOrWhiteSpace(ctx.Names))
+            user.Append("[영상 정보 (출연자 이름이 들어 있을 수 있음. 대사에 그 이름이 소리로 나올 때만 이 한글 표기를 쓰고, 대사에 없는 이름을 넣거나 다른 이름을 이걸로 바꾸지 말 것)]\n").Append(ctx.Names).Append("\n\n");
+        if (ctx.Before.Count > 0)
+        {
+            user.Append(beforeLabel).Append('\n');
+            foreach (var (j, k) in ctx.Before) user.Append(j).Append(" => ").Append(k).Append('\n');
+            user.Append('\n');
+        }
+    }
+
+    static void AppendAfter(StringBuilder user, Context ctx)
+    {
+        if (ctx.After.Count == 0) return;
+        user.Append("\n[바로 뒤에 나올 대사 (참고만, 번역하지 말 것)]\n");
+        foreach (var j in ctx.After) user.Append(j).Append('\n');
+    }
+
+    async Task<string> RunAsync(string userText, int maxTokens, CancellationToken ct)
+    {
         var template = new LLamaTemplate(weights) { AddAssistant = true };
-        template.Add("user", user.ToString());
+        template.Add("user", isQwen3 ? userText + " /no_think" : userText);
         var prompt = Encoding.UTF8.GetString(template.Apply());
         if (isQwen3) prompt += "<think>\n\n</think>\n\n";   // 생각 단계 건너뜀
 
         var inference = new InferenceParams
         {
-            MaxTokens = 40 + lines.Sum(l => Math.Max(24, l.Length * 3)),
+            MaxTokens = maxTokens,
             AntiPrompts = ["<|im_end|>", "<end_of_turn>"],
-            SamplingPipeline = new GreedySamplingPipeline(),   // 번역은 제일 그럴듯한 말 하나면 충분 (어휘가 커서 확률 샘플링은 느림)
+            SamplingPipeline = new GreedySamplingPipeline(),   // 번역은 제일 그럴듯한 말 하나면 충분
         };
         var sb = new StringBuilder();
         await foreach (var piece in executor.InferAsync(prompt, inference, ct)) sb.Append(piece);
-
-        var result = new string?[lines.Count];
-        foreach (var raw in Clean(sb.ToString()).Split('\n'))
-        {
-            var m = Regex.Match(raw.Trim(), @"^(\d+)\s*[.)．:]\s*(.*)$");
-            if (!m.Success || !int.TryParse(m.Groups[1].Value, out int n) || n < 1 || n > lines.Count) continue;
-            result[n - 1] ??= Tidy(m.Groups[2].Value);
-        }
-        if (lines.Count > 1 && result.Any(r => string.IsNullOrEmpty(r)))
-        {
-            // 형식이 깨졌으면 빠진 줄만 한 줄씩
-            for (int i = 0; i < lines.Count; i++)
-                if (string.IsNullOrEmpty(result[i])) result[i] = (await TranslateAsync(new[] { lines[i] }, before, ct))[0];
-        }
-        return result.Select((r, i) => string.IsNullOrEmpty(r) ? "" : r!).ToArray();
+        return Clean(sb.ToString());
     }
 
+    static string[] Parse(string output, int count)
+    {
+        var result = new string?[count];
+        foreach (var raw in output.Split('\n'))
+        {
+            var m = Regex.Match(raw.Trim(), @"^(\d+)\s*[.)．:]\s*(.*)$");
+            if (!m.Success || !int.TryParse(m.Groups[1].Value, out int n) || n < 1 || n > count) continue;
+            result[n - 1] ??= Tidy(m.Groups[2].Value);
+        }
+        return result.Select(r => r ?? "").ToArray();
+    }
     static string Tidy(string s)
     {
         s = s.Trim().Trim('"', '“', '”', '「', '」');
         int arrow = s.LastIndexOf("=>", StringComparison.Ordinal);
         if (arrow >= 0) s = s[(arrow + 2)..].Trim();
+        // 다듬기에서 "초벌 → 1. 고친 문장" 처럼 나오면 고친 쪽만
+        var fixedPart = Regex.Match(s, @"→\s*\d+\s*[.)．:]\s*(.+)$");
+        if (fixedPart.Success) s = fixedPart.Groups[1].Value.Trim();
+        else if (s.StartsWith("→")) s = s[1..].Trim();
+        s = Regex.Replace(s, @"^(한국어|번역|수정|검수|초벌)\s*[:：]\s*", "");   // "한국어: …" 같은 머리말
+        s = s.Replace('ー', '-').Replace('～', '~');   // 장음 부호는 한국어 자막식으로
+        // 한국어 사이에 남은 일본어 꼬리(…만나요ね, 근데なのに)는 지움
+        if (Regex.IsMatch(s, @"\p{IsHangulSyllables}"))
+            s = Regex.Replace(Regex.Replace(s, @"[\p{IsHiragana}\p{IsKatakana}]+", ""), @"\s{2,}", " ").Trim();
         return s;
     }
     static string Clean(string s)
