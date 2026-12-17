@@ -86,7 +86,8 @@ public sealed class AiSubtitleSession : IDisposable
             var until = c.End + TimeSpan.FromMilliseconds(700);
             if (found + 1 < cues.Count && cues[found + 1].Start < until) until = cues[found + 1].Start;
             if (t > until) return null;
-            return korean.TryGetValue(c.Start.Ticks, out var ko) ? ko : null;   // 번역 전이면 아직 안 띄움
+            // 번역이 아직이면 일본어 원문을 잠깐 보여 주고, 번역되면 한국어로 바뀜
+            return korean.TryGetValue(c.Start.Ticks, out var ko) && ko.Length > 0 ? ko : c.Text;
         }
     }
 
@@ -165,7 +166,8 @@ public sealed class AiSubtitleSession : IDisposable
                     {
                         frontier = p;
                         // 받아쓰기는 번역보다 훨씬 빠르다. 보는 위치 뒤로 번역 안 된 줄이 쌓이면 그래픽카드를 번역에 양보
-                        while (!ct.IsCancellationRequested && UntranslatedAhead() > 24) Thread.Sleep(250);
+                        // 보는 위치보다 3분 넘게 앞서면 쉬어서, 게임·영상 재생과 그래픽카드를 나눠 씀
+                        while (!ct.IsCancellationRequested && (UntranslatedAhead() > 24 || p > lastPosition + LookAhead)) Thread.Sleep(250);
                         MarkCovered(start, p < gap.B ? p : gap.B);
                         if (DateTime.UtcNow - lastSave > TimeSpan.FromSeconds(20)) Save();
                     }, ct);
@@ -195,16 +197,34 @@ public sealed class AiSubtitleSession : IDisposable
     async Task TranslateLoop(CancellationToken ct)
     {
         bool announced = false;
+        // 번역 모델은 무거워서(7GB) 불러오는 데 시간이 걸린다. 첫 줄을 기다리지 말고 영상 열자마자 미리 불러 둠
+        try
+        {
+            await translatorGate.WaitAsync(ct);
+            try
+            {
+                if (translator == null && AiTranslator.ModelReady)
+                {
+                    Report("AI 자막: 번역 모델 불러오는 중…");
+                    translator = await Task.Run(AiTranslator.Create, ct);
+                    Report("AI 자막: 번역 준비 끝");
+                }
+            }
+            finally { translatorGate.Release(); }
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception e) { Log(e.ToString()); }
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                AiCue? next; List<AiCue> batch; List<(string, string)> before;
+                AiCue? next; List<AiCue> batch; List<(string, string)> before; bool allDone;
                 lock (gate)
                 {
                     var pos = lastPosition - TimeSpan.FromSeconds(5);
                     var pending = cues.Where(c => !korean.ContainsKey(c.Start.Ticks)).ToList();
-                    next = pending.FirstOrDefault(c => c.Start >= pos) ?? pending.FirstOrDefault();
+                    allDone = pending.Count == 0;
+                    next = pending.FirstOrDefault(c => c.Start >= pos && c.Start <= lastPosition + LookAhead);   // 보는 곳 근처만 (나머지는 볼 때 함)
                     // 보는 위치에서 가까운 줄부터 이어지는 8줄을 한 번에
                     batch = next == null ? new() : pending.Where(c => c.Start >= next.Start).Take(8).ToList();
                     before = next == null ? new() : cues.Where(c => c.Start < next.Start && korean.ContainsKey(c.Start.Ticks))
@@ -212,7 +232,7 @@ public sealed class AiSubtitleSession : IDisposable
                 }
                 if (next == null)
                 {
-                    if (Done && !announced)
+                    if (Done && allDone && !announced)
                     {
                         announced = true;
                         Save(); WriteSrt();
@@ -266,6 +286,9 @@ public sealed class AiSubtitleSession : IDisposable
             if (i < 0) cues.Add(cue); else cues.Insert(i, cue);
         }
     }
+
+    /// <summary>보는 위치에서 이만큼 앞까지만 미리 만든다</summary>
+    static readonly TimeSpan LookAhead = TimeSpan.FromMinutes(3);
 
     int UntranslatedAhead()
     {

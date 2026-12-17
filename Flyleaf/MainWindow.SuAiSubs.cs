@@ -49,8 +49,16 @@ public partial class MainWindow
         }
         var t = TimeSpan.FromTicks(Player.CurTime);
         aiSession.EnsureWorking(t);
-        MediaElement.ExtraSubtitleText = aiSession.TextAt(t) ?? "";
+        var text = aiSession.TextAt(t) ?? "";
+        if (text != aiLastShown)
+        {
+            aiLastShown = text;
+            if (text.Length > 0) AiSubtitleSession.Log($"표시 {t:hh\\:mm\\:ss}: {text}");
+        }
+        MediaElement.ExtraSubtitleText = text;
     }
+
+    string aiLastShown = "";
 
     void AiStatus(string message)
     {
