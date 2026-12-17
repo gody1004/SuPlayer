@@ -91,7 +91,7 @@ public sealed class AiSubtitleEngine : IDisposable
         DisableTimestamps(whisperBeam);
         vadFactory = WhisperVadFactory.FromPath(VadModelPath);
         vad = vadFactory.CreateBuilder()
-            .WithThreshold(0.45f)
+            .WithThreshold(0.35f)
             .WithMinSpeechDuration(TimeSpan.FromMilliseconds(200))
             .WithMinSilenceDuration(TimeSpan.FromMilliseconds(350))
             .WithMaxSpeechDuration(TimeSpan.FromSeconds(12))
@@ -146,7 +146,7 @@ public sealed class AiSubtitleEngine : IDisposable
             var all = buf.ToArray();
             double bufLen = all.Length / (double)Rate;
             int consumed = all.Length;
-            foreach (var (s, e) in Merge(vad.DetectSpeech(all)))
+            foreach (var (s, e) in Segments(all))
             {
                 // 덩어리 끝에 걸친 말은 다음 덩어리와 이어서 받아쓴다
                 if (!end && e > bufLen - 1.0) { consumed = (int)(s * Rate); break; }
@@ -162,6 +162,80 @@ public sealed class AiSubtitleEngine : IDisposable
             onProgress?.Invoke(bufStart);
         }
         onProgress?.Invoke(to ?? audio.Duration);
+    }
+
+    const double Frame = 0.1;   // 소리 크기를 재는 단위 (초)
+
+    /// <summary>
+    /// 받아쓸 구간 = 말소리 감지(VAD) ∪ 소리 크기로 찾은 구간.
+    /// VAD 는 보통 대화로 학습돼서 신음·비명 섞인 대사를 거의 못 잡는다 (실제로 4분 넘게 대사가 이어지는 장면에서 3초만 잡음).
+    /// 그래서 배경보다 확실히 큰 소리가 나는 곳도 받아쓰고, 긴 구간은 조용한 곳에서 8초 이하로 자른다.
+    /// </summary>
+    IEnumerable<(double S, double E)> Segments(float[] all)
+    {
+        var rms = FrameRms(all);
+        var spans = vad.DetectSpeech(all).Select(v => (v.Start.TotalSeconds, v.End.TotalSeconds)).ToList();
+        spans.AddRange(LoudSpans(rms));
+        spans.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+        // 겹치거나 가까운 구간은 합치고
+        var merged = new List<(double S, double E)>();
+        foreach (var (s, e) in spans)
+        {
+            if (merged.Count > 0 && s - merged[^1].E <= MergeGap) merged[^1] = (merged[^1].S, Math.Max(merged[^1].E, e));
+            else merged.Add((s, e));
+        }
+        // 긴 구간은 조용한 곳에서 자름
+        foreach (var (s, e) in merged)
+            foreach (var piece in Split(s, e, rms)) yield return piece;
+    }
+
+    static float[] FrameRms(float[] all)
+    {
+        int n = (int)(Frame * Rate), count = all.Length / n;
+        var rms = new float[count];
+        for (int i = 0; i < count; i++)
+        {
+            double sum = 0;
+            for (int j = i * n; j < (i + 1) * n; j++) sum += all[j] * all[j];
+            rms[i] = (float)Math.Sqrt(sum / n);
+        }
+        return rms;
+    }
+
+    /// <summary>배경(조용한 쪽 20%)보다 3배 넘게 크고, 너무 작지 않은 소리가 0.4초 넘게 이어지는 곳</summary>
+    static IEnumerable<(double S, double E)> LoudSpans(float[] rms)
+    {
+        if (rms.Length == 0) yield break;
+        var sorted = rms.OrderBy(x => x).ToArray();
+        float floor = sorted[(int)(sorted.Length * 0.2)];
+        float threshold = Math.Max(floor * 3f, 0.006f);
+        int start = -1, quiet = 0;
+        for (int i = 0; i <= rms.Length; i++)
+        {
+            bool loud = i < rms.Length && rms[i] > threshold;
+            if (loud) { if (start < 0) start = i; quiet = 0; continue; }
+            if (start < 0) continue;
+            if (i < rms.Length && ++quiet <= 4) continue;   // 0.4초까지 끊겨도 같은 구간
+            int end = i - (i < rms.Length ? quiet : 0) + 1;
+            if ((end - start) * Frame >= 0.4) yield return (start * Frame, Math.Min(rms.Length, end) * Frame);
+            start = -1; quiet = 0;
+        }
+    }
+
+    /// <summary>MergeMax 보다 긴 구간을 4~8초 사이의 가장 조용한 곳에서 자른다</summary>
+    static IEnumerable<(double S, double E)> Split(double s, double e, float[] rms)
+    {
+        while (e - s > MergeMax)
+        {
+            int from = (int)((s + 4) / Frame), to = Math.Min(rms.Length - 1, (int)((s + 8) / Frame));
+            int cut = from;
+            for (int i = from; i <= to; i++) if (rms[i] < rms[cut]) cut = i;
+            double at = cut * Frame;
+            if (at <= s) at = s + 8;
+            yield return (s, at);
+            s = at;
+        }
+        yield return (s, e);
     }
 
     /// <summary>가까운 말소리 구간을 묶는다 (짧은 조각마다 따로 하면 느리고 문장이 끊김)</summary>

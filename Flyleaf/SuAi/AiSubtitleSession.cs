@@ -168,7 +168,7 @@ public sealed class AiSubtitleSession : IDisposable
                         frontier = p;
                         // 받아쓰기는 번역보다 훨씬 빠르다. 보는 위치 뒤로 번역 안 된 줄이 쌓이면 그래픽카드를 번역에 양보
                         // 보는 위치보다 3분 넘게 앞서면 쉬어서, 게임·영상 재생과 그래픽카드를 나눠 씀
-                        while (!ct.IsCancellationRequested && (UntranslatedAhead() > 24 || p > lastPosition + LookAhead)) Thread.Sleep(250);
+                        while (!ct.IsCancellationRequested && (UntranslatedAhead() > 36 || p > lastPosition + LookAhead)) Thread.Sleep(250);
                         MarkCovered(start, p < gap.B ? p : gap.B);
                         if (DateTime.UtcNow - lastSave > TimeSpan.FromSeconds(20)) Save();
                     }, ct);
@@ -230,11 +230,11 @@ public sealed class AiSubtitleSession : IDisposable
                     allDone = pending.Count == 0 && refined.Count >= cues.Count;
                     // 1) 아직 번역 안 된 줄 (보는 위치에서 가까운 것부터 8줄)
                     var next = pending.FirstOrDefault(c => c.Start >= pos && c.Start <= end);
-                    batch = next == null ? new() : pending.Where(c => c.Start >= next.Start).Take(8).ToList();
+                    batch = next == null ? new() : TakeBatch(pending.Where(c => c.Start >= next.Start));
                     // 2) 다 번역돼 있으면, 뒤 문맥까지 갖춰진 줄을 한 번 더 다듬기
                     if (batch.Count == 0 && !busy)
                     {
-                        var todo = cues.Where(c => c.Start >= pos && c.Start <= end && korean.ContainsKey(c.Start.Ticks) && !refined.Contains(c.Start.Ticks)).Take(8).ToList();
+                        var todo = TakeBatch(cues.Where(c => c.Start >= pos && c.Start <= end && korean.ContainsKey(c.Start.Ticks) && !refined.Contains(c.Start.Ticks)));
                         if (todo.Count > 0)
                         {
                             int lastIdx = cues.IndexOf(todo[^1]);
@@ -341,6 +341,18 @@ public sealed class AiSubtitleSession : IDisposable
     /// <summary>보는 위치에서 이만큼 앞까지만 미리 만든다</summary>
     static readonly TimeSpan LookAhead = TimeSpan.FromMinutes(3);
 
+    /// <summary>한 번에 번역할 줄: 짧은 줄(신음·효과음)이 많으면 12줄까지, 길면 글자 수 160자쯤에서 끊음</summary>
+    static List<AiCue> TakeBatch(IEnumerable<AiCue> source)
+    {
+        var batch = new List<AiCue>(); int chars = 0;
+        foreach (var c in source)
+        {
+            if (batch.Count >= 12 || (batch.Count >= 4 && chars + c.Text.Length > 160)) break;
+            batch.Add(c); chars += c.Text.Length;
+        }
+        return batch;
+    }
+
     int UntranslatedAhead()
     {
         lock (gate)
@@ -406,10 +418,14 @@ public sealed class AiSubtitleSession : IDisposable
     string CachePath => Path.Combine(CacheDir, CacheKey() + ".json");
     public string SrtPath => Path.Combine(CacheDir, Path.GetFileNameWithoutExtension(Input) + " [" + CacheKey()[..6] + "].ko.srt");
 
+    /// <summary>2 = 소리 크기로도 대사 구간을 찾는 방식 (1.5.4)</summary>
+    const int CacheVersion = 2;
+
     sealed class CacheFile
     {
         public string Input { get; set; } = "";
         public bool Done { get; set; }
+        public int Version { get; set; }
         public List<long[]> Covered { get; set; } = new();
         public List<CacheCue> Cues { get; set; } = new();
     }
@@ -422,6 +438,7 @@ public sealed class AiSubtitleSession : IDisposable
             if (!File.Exists(CachePath)) return;
             var c = JsonSerializer.Deserialize<CacheFile>(File.ReadAllText(CachePath));
             if (c == null) return;
+            if (c.Version < CacheVersion) return;   // 예전 방식으로 만든 자막(대사가 많이 빠짐)은 새로 만듦
             lock (gate)
             {
                 cues.AddRange(c.Cues.Select(x => new AiCue(TimeSpan.FromTicks(x.S), TimeSpan.FromTicks(x.E), x.T)).OrderBy(x => x.Start));
@@ -442,7 +459,7 @@ public sealed class AiSubtitleSession : IDisposable
             lock (gate)
                 c = new CacheFile
                 {
-                    Input = Input, Done = Done,
+                    Input = Input, Done = Done, Version = CacheVersion,
                     Covered = covered.Select(x => new[] { x.A.Ticks, x.B.Ticks }).ToList(),
                     Cues = cues.Select(x => new CacheCue { S = x.Start.Ticks, E = x.End.Ticks, T = x.Text, K = korean.GetValueOrDefault(x.Start.Ticks), R = refined.Contains(x.Start.Ticks) }).ToList(),
                 };
