@@ -186,6 +186,7 @@ public partial class MainWindow
         }
 
         var media = GetQueueMediaFiles(inputs);
+        if (media is [var one]) ArmResume(one); // Su: 지난번에 보던 파일을 다시 열면 보던 위치부터
         if (media is [var single] && IsSuLocalMediaFile(single)) await RunPlaylistOperation(() => OpenSuFolderOfFile(single)); // Su: 그 폴더가 재생목록
         else if (media.Length > 0) await RunPlaylistOperation(() => OpenQueueInputs(media));
     }

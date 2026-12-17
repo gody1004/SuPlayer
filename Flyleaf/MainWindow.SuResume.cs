@@ -63,15 +63,23 @@ public partial class MainWindow
         var albums = MediaElement.Albums;
         if (albums.Albums.Count > 0) albums.Select(albums.Albums[0]);
 
-        if (LoadResume() is not { } resume) return;
+        if (LoadResume() is not { } resume || !File.Exists(resume.Input)) return;
         var source = queue.Sources.FirstOrDefault(s => string.Equals(s.Input, resume.Input, StringComparison.OrdinalIgnoreCase));
-        if (source == null || !File.Exists(resume.Input)) return;
+        ArmResume(resume.Input);
+        if (source != null) queue.Open(source);
+        else _ = RunPlaylistOperation(() => OpenSuFolderOfFile(resume.Input)); // 앨범에 없는 파일이면 그 폴더째 열고 이어 보기
+    }
 
+    /// <summary>input 이 지난번에 보던 파일이면, 열리고 나서 보던 위치로 옮기게 걸어 둠</summary>
+    void ArmResume(string input)
+    {
+        if (LoadResume() is not { } resume || !string.Equals(resume.Input, input, StringComparison.OrdinalIgnoreCase)) return;
         // 끝나기 직전에 껐으면 처음부터
         bool nearEnd = resume.Duration > 0 && resume.Duration - resume.Position < TimeSpan.FromSeconds(15).Ticks;
-        suPendingResume = nearEnd ? null : resume;
+        if (nearEnd || resume.Position <= 0) return;
+        suPendingResume = resume;
+        Player.OpenCompleted -= ResumeOpenCompleted;
         Player.OpenCompleted += ResumeOpenCompleted;
-        queue.Open(source);
     }
 
     void ResumeOpenCompleted(object? sender, OpenCompletedArgs e)
