@@ -14,6 +14,21 @@ public static class FlyleafFileDelete
     public static bool IsLocalFilePath(string? input)
         => !string.IsNullOrWhiteSpace(input) && !input.Contains("://", StringComparison.Ordinal) && Path.IsPathFullyQualified(input);
 
+    /// <summary>파일을 지우기 바로 전에 알림 (그 파일로 자막을 만들던 중이면 멈추게)</summary>
+    public static event Action<string>? Deleting;
+
+    /// <summary>영상과, 같은 이름의 .srt 자막을 함께 휴지통으로 보냄. 성공하면 null.</summary>
+    public static async Task<string?> SendToRecycleBinWithSubtitlesAsync(string path)
+    {
+        Deleting?.Invoke(path);
+        if (await SendToRecycleBinAsync(path) is { } error) return error;
+        if (FlyleafSubtitleFiles.IsShared(path)) return null;
+        var failed = new List<string>();
+        foreach (var subtitle in FlyleafSubtitleFiles.Find(path))
+            if (await SendToRecycleBinAsync(subtitle) is { } subtitleError) failed.Add($"영상은 삭제했지만 자막이 남았습니다: {Path.GetFileName(subtitle)} ({subtitleError})");
+        return failed.Count == 0 ? null : string.Join("\n", failed);
+    }
+
     /// <summary>재생기가 파일을 놓을 때까지 잠깐씩 기다리며 휴지통으로 보냄. 실패하면 오류 문구, 성공하면 null.</summary>
     public static async Task<string?> SendToRecycleBinAsync(string path, int attempts = 25)
     {

@@ -83,10 +83,13 @@ public partial class MainWindow
             if (source != null && queue.Sources.Contains(source)) queue.Remove(source);
             else Player.Stop();
 
+            BlockAiFor(path!); // 이 영상의 자막을 만들던 중이면 그만둠 (파일을 놓아야 옮길 수 있음)
+
             MediaElement.ShowOSD($"보내는 중: {name}");
-            var error = await SuFileMove.MoveAsync(path!, folder);
+            var (error, warning) = await SuFileMove.MoveAsync(path!, folder);
             if (playlistDisposed) return;
-            if (error == null) MediaElement.ShowOSD($"{SuFolderTitle(folder)} 폴더로 보냄: {name}");
+            if (warning != null) MessageBox.Show(this, $"영상은 보냈지만 자막 파일을 같이 보내지 못했습니다.\n\n{name}\n→ {folder}\n\n{warning}", "폴더로 보내기", MessageBoxButton.OK, MessageBoxImage.Warning);
+            else if (error == null) MediaElement.ShowOSD($"{SuFolderTitle(folder)} 폴더로 보냄: {name}");
             else MessageBox.Show(this, $"파일을 보내지 못했습니다. 원래 파일은 그대로 있습니다.\n\n{name}\n→ {folder}\n\n{error}", "폴더로 보내기", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally { sendingFile = false; }
@@ -100,13 +103,35 @@ internal static class SuFileMove
         => string.Equals(Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(Path.GetFullPath(path)) ?? ""),
             Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)), StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>성공하면 null, 실패하면 오류 문구. 재생기가 파일을 놓을 때까지 잠깐씩 기다리며 다시 해 봄.</summary>
-    public static Task<string?> MoveAsync(string path, string folder, int attempts = 25) => Task.Run(async () =>
+    /// <summary>
+    /// 영상과, 같은 이름의 .srt 자막을 같이 옮김. Error = 영상을 못 옮김(원본 그대로), Warning = 영상은 옮겼는데 자막을 못 옮김.
+    /// 재생기가 파일을 놓을 때까지 잠깐씩 기다리며 다시 해 봄.
+    /// </summary>
+    public static Task<(string? Error, string? Warning)> MoveAsync(string path, string folder, int attempts = 25) => Task.Run<(string?, string?)>(async () =>
+    {
+        var stem = Path.GetFileNameWithoutExtension(path);
+        // 영상 이름 뒤에 붙는 부분만 (".srt", ".ko.srt")
+        var subtitles = FlyleafSubtitleFiles.Find(path).Select(file => (File: file, Suffix: Path.GetFileName(file)[stem.Length..])).ToArray();
+        var target = FreeName(path, folder, subtitles.Select(s => s.Suffix).ToArray());
+        if (await Retry(() => Move(path, target), attempts) is { } error) return (error, null);
+
+        bool shared = FlyleafSubtitleFiles.IsShared(path); // 이름이 같은 다른 영상이 남아 있으면 자막은 복사만
+        var warnings = new List<string>();
+        foreach (var (file, suffix) in subtitles)
+        {
+            var to = Path.Combine(folder, Path.GetFileNameWithoutExtension(target) + suffix);
+            if (await Retry(() => { if (shared) File.Copy(file, to); else Move(file, to); }, attempts) is { } failed)
+                warnings.Add($"{Path.GetFileName(file)}: {failed}");
+        }
+        return (null, warnings.Count == 0 ? null : string.Join("\n", warnings));
+    });
+
+    static async Task<string?> Retry(Action action, int attempts)
     {
         string? error = null;
         for (int attempt = 0; attempt < attempts; attempt++)
         {
-            try { Move(path, folder); return null; }
+            try { action(); return null; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 error = ex.Message;
@@ -116,22 +141,20 @@ internal static class SuFileMove
             await Task.Delay(200);
         }
         return error;
-    });
+    }
 
-    static void Move(string path, string folder)
+    static void Move(string path, string target)
     {
-        bool sameVolume = string.Equals(Path.GetPathRoot(Path.GetFullPath(path)), Path.GetPathRoot(Path.GetFullPath(folder)), StringComparison.OrdinalIgnoreCase);
-        if (sameVolume) { File.Move(path, FreeName(path, folder)); return; }
+        bool sameVolume = string.Equals(Path.GetPathRoot(Path.GetFullPath(path)), Path.GetPathRoot(Path.GetFullPath(target)), StringComparison.OrdinalIgnoreCase);
+        if (sameVolume) { File.Move(path, target); return; }
 
         // 복사 전에 원본을 지울 수 있는지(아무도 안 쓰는지) 먼저 확인
         using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
-        var partial = Path.Combine(folder, $"{Guid.NewGuid():N}.supart");
-        string target;
+        var partial = Path.Combine(Path.GetDirectoryName(target)!, $"{Guid.NewGuid():N}.supart");
         try
         {
             File.Copy(path, partial);
             if (new FileInfo(partial).Length != new FileInfo(path).Length) throw new IOException("복사한 파일의 크기가 원본과 다릅니다");
-            target = FreeName(path, folder);
             File.Move(partial, target);
         }
         catch { TryDelete(partial); throw; }
@@ -139,12 +162,15 @@ internal static class SuFileMove
         catch { TryDelete(target); throw; } // 원본을 못 지우면 두 벌이 되지 않게 되돌림
     }
 
-    static string FreeName(string path, string folder)
+    /// <summary>영상도 자막도 겹치지 않는 이름</summary>
+    static string FreeName(string path, string folder, string[] suffixes)
     {
         string name = Path.GetFileNameWithoutExtension(path), extension = Path.GetExtension(path);
-        var target = Path.Combine(folder, name + extension);
-        for (int i = 2; File.Exists(target) || Directory.Exists(target); i++) target = Path.Combine(folder, $"{name} ({i}){extension}");
-        return target;
+        for (int i = 1; ; i++)
+        {
+            var stem = Path.Combine(folder, i == 1 ? name : $"{name} ({i})");
+            if (!Path.Exists(stem + extension) && !suffixes.Any(suffix => Path.Exists(stem + suffix))) return stem + extension;
+        }
     }
 
     static void TryDelete(string path) { try { File.Delete(path); } catch { } }

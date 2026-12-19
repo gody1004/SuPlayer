@@ -34,7 +34,7 @@ public partial class MainWindow
             if (source != null && queue.Sources.Contains(source)) queue.Remove(source);
             else Player.Stop();
 
-            var error = await FlyleafFileDelete.SendToRecycleBinAsync(path!);
+            var error = await FlyleafFileDelete.SendToRecycleBinWithSubtitlesAsync(path!);
             if (error == null) MediaElement.ShowOSD($"휴지통으로 삭제함: {name}");
             else MessageBox.Show(this, $"파일을 삭제하지 못했습니다.\n\n{name}\n\n{error}", "파일 삭제", MessageBoxButton.OK, MessageBoxImage.Error);
         }

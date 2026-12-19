@@ -46,6 +46,13 @@ public sealed class AiSubtitleSession : IDisposable
     readonly HashSet<long> refined = new();                    // 한 번 더 다듬은 줄
     TimeSpan lastPosition;
     Task? translateWorker;
+
+    /// <summary>창이 트레이로 숨어 있음: 보는 위치와 상관없이 끝까지 만든다</summary>
+    public bool Background { get => background; set => background = value; }
+    volatile bool background;
+
+    /// <summary>게임을 하면서 보는 중일 때만 보는 위치 조금 앞까지로 제한 (그래픽카드를 나눠 쓰려고). 그 밖에는 끝까지 쭉 만든다.</summary>
+    bool NearOnly => GpuLoad.Busy && !background;
     readonly CancellationTokenSource life = new();
 
     static AiTranslator? translator;
@@ -79,6 +86,17 @@ public sealed class AiSubtitleSession : IDisposable
         }
     }
     static readonly SemaphoreSlim translatorGate = new(1, 1);
+
+    /// <summary>다 만들었으면 번역 모델(약 7GB)을 내려서 그래픽 메모리를 돌려준다</summary>
+    static async Task ReleaseTranslatorAsync(CancellationToken ct)
+    {
+        await translatorGate.WaitAsync(ct);
+        try { var old = translator; translator = null; old?.Dispose(); }
+        finally { translatorGate.Release(); }
+    }
+
+    /// <summary>받아쓰기·번역·다듬기까지 모두 끝남</summary>
+    public bool Finished { get { lock (gate) return Done && cues.All(c => korean.ContainsKey(c.Start.Ticks) && refined.Contains(c.Start.Ticks)); } }
 
     CancellationTokenSource? cts;
     Task? worker;
@@ -207,10 +225,10 @@ public sealed class AiSubtitleSession : IDisposable
                     {
                         frontier = p;
                         // 받아쓰기는 번역보다 훨씬 빠르다. 보는 위치 뒤로 번역 안 된 줄이 쌓이면 그래픽카드를 번역에 양보
-                        // 보는 위치보다 3분 넘게 앞서면 쉬어서, 게임·영상 재생과 그래픽카드를 나눠 씀
+                        // 게임하면서 보는 중이면 보는 위치보다 3분 넘게 앞섰을 때 쉼
                         // 게임 중엔 그래픽카드가 모자라서, 보는 위치보다 30초 넘게 앞섰고 번역 안 된 줄이 6줄 넘으면 번역이 따라올 때까지 쉼
                         while (!ct.IsCancellationRequested &&
-                               (UntranslatedAhead() > 36 || p > lastPosition + LookAhead ||
+                               (UntranslatedAhead() > 36 || (NearOnly && p > lastPosition + LookAhead) ||
                                 (GpuLoad.Busy && p > lastPosition + TimeSpan.FromSeconds(30) && UntranslatedAhead() > 6)))
                             Thread.Sleep(250);
                         MarkCovered(start, p < gap.B ? p : gap.B);
@@ -244,12 +262,15 @@ public sealed class AiSubtitleSession : IDisposable
         // 번역 모델은 무거워서(7GB) 불러오는 데 시간이 걸린다. 첫 줄을 기다리지 말고 영상 열자마자 미리 불러 둠
         try
         {
+            if (!Finished)   // 이미 다 만든 영상이면 무거운 모델을 부를 필요 없음
+            {
             await translatorGate.WaitAsync(ct);
             try
             {
                 if (AiTranslator.ModelReady || AiTranslator.SmallModelReady) { await EnsureTranslatorAsync(GpuLoad.Busy, ct); Report("AI 자막: 번역 준비 끝"); }
             }
             finally { translatorGate.Release(); }
+            }
         }
         catch (OperationCanceledException) { return; }
         catch (Exception e) { Log(e.ToString()); }
@@ -263,20 +284,23 @@ public sealed class AiSubtitleSession : IDisposable
                 lock (gate)
                 {
                     var pos = lastPosition - TimeSpan.FromSeconds(5);
-                    var end = lastPosition + LookAhead;
+                    var end = NearOnly ? lastPosition + LookAhead : TimeSpan.MaxValue;
                     // 신음·숨소리만 있는 줄은 번역 AI 없이 바로 한글 소리로
                     foreach (var c in cues)
                         if (!korean.ContainsKey(c.Start.Ticks) && Interjection.TryConvert(c.Text, out var sound))
                         { korean[c.Start.Ticks] = sound; refined.Add(c.Start.Ticks); }
                     var pending = cues.Where(c => !korean.ContainsKey(c.Start.Ticks)).ToList();
-                    allDone = pending.Count == 0 && refined.Count >= cues.Count;
+                    // 게임 중엔 다듬기를 안 하니 번역만 끝나도 다 된 것으로 봄
+                    allDone = pending.Count == 0 && (busy || cues.All(c => refined.Contains(c.Start.Ticks)));
                     // 1) 아직 번역 안 된 줄 (보는 위치에서 가까운 것부터 8줄)
-                    var next = pending.FirstOrDefault(c => c.Start >= pos && c.Start <= end);
+                    var next = pending.FirstOrDefault(c => c.Start >= pos && c.Start <= end)
+                        ?? (NearOnly ? null : pending.FirstOrDefault());   // 앞쪽이 끝났으면 지나온 빈 곳도 채움
                     batch = next == null ? new() : TakeBatch(pending.Where(c => c.Start >= next.Start));
                     // 2) 다 번역돼 있으면, 뒤 문맥까지 갖춰진 줄을 한 번 더 다듬기
                     if (batch.Count == 0 && !busy)
                     {
                         var todo = TakeBatch(cues.Where(c => c.Start >= pos && c.Start <= end && korean.ContainsKey(c.Start.Ticks) && !refined.Contains(c.Start.Ticks)));
+                        if (todo.Count == 0) todo = TakeBatch(cues.Where(c => korean.ContainsKey(c.Start.Ticks) && !refined.Contains(c.Start.Ticks)));
                         if (todo.Count > 0)
                         {
                             int lastIdx = cues.IndexOf(todo[^1]);
@@ -299,8 +323,10 @@ public sealed class AiSubtitleSession : IDisposable
                     if (Done && allDone && !announced)
                     {
                         announced = true;
-                        Save(); WriteSrt();
-                        Report($"AI 한글 자막을 다 만들었어요 ({CueCount}줄)");
+                        Save();
+                        bool saved = WriteSrt();
+                        Report($"AI 한글 자막을 다 만들었어요 ({CueCount}줄)" + (saved ? "" : " · 영상 폴더에 SRT를 저장하지 못했어요"));
+                        await ReleaseTranslatorAsync(ct);
                     }
                     await Task.Delay(300, ct);
                     continue;
@@ -451,7 +477,10 @@ public sealed class AiSubtitleSession : IDisposable
     }
 
     string CachePath => Path.Combine(CacheDir, CacheKey() + ".json");
-    public string SrtPath => Path.Combine(CacheDir, Path.GetFileNameWithoutExtension(Input) + " [" + CacheKey()[..6] + "].ko.srt");
+    /// <summary>영상 옆에 같은 이름으로 두는 자막. 다음부터는 이 파일로 연다.</summary>
+    public string SrtPath => Path.ChangeExtension(Input, ".srt");
+    readonly object srtGate = new();
+    bool wroteSrt;
 
     /// <summary>2 = 소리 크기로도 대사 구간을 찾는 방식 (1.5.4)</summary>
     const int CacheVersion = 2;
@@ -506,27 +535,48 @@ public sealed class AiSubtitleSession : IDisposable
         catch { }
     }
 
-    /// <summary>다 만들면 다른 플레이어에서도 쓸 수 있게 .srt 로도 남긴다</summary>
-    void WriteSrt()
+    /// <summary>다 만든 자막을 영상 옆에 .srt 로 저장. 이미 다른 자막 파일이 있으면 덮어쓰지 않는다. 저장하지 못하면 false.</summary>
+    bool WriteSrt()
     {
-        try
+        var sb = new StringBuilder();
+        lock (gate)
+            for (int i = 0; i < cues.Count; i++)
+            {
+                // 화면에 띄울 때처럼 짧은 말도 읽을 수 있게 조금 더 (다음 줄 전까지)
+                var until = cues[i].End + TimeSpan.FromMilliseconds(700);
+                if (i + 1 < cues.Count && cues[i + 1].Start < until) until = cues[i + 1].Start;
+                var text = korean.GetValueOrDefault(cues[i].Start.Ticks);
+                sb.Append(i + 1).Append("\r\n")
+                  .Append(Srt(cues[i].Start)).Append(" --> ").Append(Srt(until)).Append("\r\n")
+                  .Append(string.IsNullOrEmpty(text) ? cues[i].Text : text).Append("\r\n\r\n");
+            }
+        var tmp = SrtPath + ".tmp";
+        lock (srtGate)
         {
-            var sb = new StringBuilder();
-            lock (gate)
-                for (int i = 0; i < cues.Count; i++)
-                    sb.Append(i + 1).Append("\r\n")
-                      .Append(Srt(cues[i].Start)).Append(" --> ").Append(Srt(cues[i].End)).Append("\r\n")
-                      .Append(korean.GetValueOrDefault(cues[i].Start.Ticks) ?? cues[i].Text).Append("\r\n\r\n");
-            File.WriteAllText(SrtPath, sb.ToString(), new UTF8Encoding(true));
+            // 그새 다른 영상으로 넘어갔거나 영상을 옮기고 지웠으면 자막만 남기지 않음
+            if (disposed || !File.Exists(Input)) return false;
+            if (sb.Length == 0) return true;   // 대사가 없는 영상
+            try
+            {
+                if (File.Exists(SrtPath) && !wroteSrt) return true;
+                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(true));
+                File.Move(tmp, SrtPath, true);
+                wroteSrt = true;
+                return true;
+            }
+            catch (Exception e)
+            {
+                Log("SRT 저장 실패: " + e.Message);
+                try { File.Delete(tmp); } catch { }
+                return false;
+            }
         }
-        catch { }
         static string Srt(TimeSpan t) => $"{(int)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00},{t.Milliseconds:000}";
     }
 
     public void Dispose()
     {
-        if (disposed) return;
-        disposed = true;
+        lock (srtGate) { if (disposed) return; disposed = true; }
         life.Cancel();
         cts?.Cancel();
         Save();

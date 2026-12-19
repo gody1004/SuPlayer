@@ -457,7 +457,7 @@ public partial class FlyleafQueuePanel : UserControl
             target.Remove(sources); // 보던 파일이면 다음 항목으로 넘어가서 파일을 놓게 함
             var failed = new List<string>();
             foreach (var file in files)
-                if (await FlyleafFileDelete.SendToRecycleBinAsync(file) is { } error) failed.Add($"{System.IO.Path.GetFileName(file)}: {error}");
+                if (await FlyleafFileDelete.SendToRecycleBinWithSubtitlesAsync(file) is { } error) failed.Add($"{System.IO.Path.GetFileName(file)}: {error}");
 
             if (failed.Count == 0) Context?.MediaElement?.ShowOSD(files.Length == 0 ? $"목록에서 {sources.Length}개 뺌" : $"휴지통으로 {files.Length}개 삭제함");
             else MessageBox.Show(Window.GetWindow(this), "일부 파일을 삭제하지 못했습니다.\n\n" + string.Join("\n", failed.Take(10)), "파일 삭제", MessageBoxButton.OK, MessageBoxImage.Error);
