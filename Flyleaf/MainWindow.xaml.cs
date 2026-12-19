@@ -266,6 +266,7 @@ public partial class MainWindow : Window
         RestoreStartupPanels();
         if (!MediaElement.HasOverlayPanel) MediaElement.SuShowQueuePanel(TimeSpan.FromSeconds(4));
         Player.Audio.Mute = true; // Su: 켤 때는 항상 무음으로 시작
+        InitializeSuNowPlaying(); // Su: 왼쪽 위에 파일 이름과 진행률
         InitializeSuTrayPause(); // Su: 트레이로 숨어 있는 동안에는 재생하지 않음
         StartSuSession(); // Su: 첫 번째 앨범 + 지난번 보던 곳부터 이어 보기
         panelLayoutBaseline = ReadPanelLayout();

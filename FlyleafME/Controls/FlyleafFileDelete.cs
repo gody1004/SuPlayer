@@ -8,7 +8,11 @@ public static class FlyleafFileDelete
 {
     /// <summary>내 컴퓨터에 있는 실제 파일인지 (주소·디스크 폴더 등은 제외)</summary>
     public static bool IsLocalFile(string? input)
-        => !string.IsNullOrWhiteSpace(input) && !input.Contains("://", StringComparison.Ordinal) && Path.IsPathFullyQualified(input) && File.Exists(input);
+        => IsLocalFilePath(input) && File.Exists(input);
+
+    /// <summary>내 컴퓨터의 파일 경로 모양인지만 봄 (디스크를 읽지 않아 자주 불러도 됨)</summary>
+    public static bool IsLocalFilePath(string? input)
+        => !string.IsNullOrWhiteSpace(input) && !input.Contains("://", StringComparison.Ordinal) && Path.IsPathFullyQualified(input);
 
     /// <summary>재생기가 파일을 놓을 때까지 잠깐씩 기다리며 휴지통으로 보냄. 실패하면 오류 문구, 성공하면 null.</summary>
     public static async Task<string?> SendToRecycleBinAsync(string path, int attempts = 25)

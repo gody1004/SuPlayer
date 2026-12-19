@@ -68,7 +68,14 @@
                                     </StackPanel>
                                     <Border Grid.Column="2" Width="1" Height="12" Margin="8,0" Opacity="0.5"
                                             Background="{DynamicResource FlyleafME.OverlaySecondaryTextBrush}"/>
-                                    <TextBlock x:Name="MediaTitle" Grid.Column="3" FontSize="11" Margin="0,0,12,0"
+                                    <Grid Grid.Column="3" HorizontalAlignment="Left">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="SuHeaderPercent" Grid.Column="1" FontSize="11" FontWeight="SemiBold" Margin="0,0,12,0"
+                                               Foreground="{DynamicResource FlyleafME.AccentIconBrush}" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="MediaTitle" Grid.Column="0" FontSize="11" Margin="0,0,8,0"
                                                TextTrimming="CharacterEllipsis"
                                                Foreground="{DynamicResource FlyleafME.OverlaySecondaryTextBrush}"
                                                VerticalAlignment="Center">
@@ -83,6 +90,7 @@
                                             </Style>
                                         </TextBlock.Style>
                                     </TextBlock>
+                                    </Grid>
                                 </Grid>
 
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -161,6 +169,19 @@
                         <me:FlyleafPlaybackBar x:Name="PlaybackBar" Visibility="Hidden"/>
                     </me:FlyleafOverlayLayout.BottomContent>
                 </me:FlyleafOverlayLayout>
+                <!-- Su플레이어: 지금 재생 중인 파일 이름과 진행률 (왼쪽 위에 작게) -->
+                <Border x:Name="SuNowPlaying" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6,6,48,0" Padding="7,2,7,3"
+                        CornerRadius="4" Background="#73000000" IsHitTestVisible="False" Visibility="Collapsed">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="SuNowName" FontSize="11" Foreground="#E6FFFFFF" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="SuNowPercent" Grid.Column="1" FontSize="11" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource FlyleafME.AccentIconBrush}"/>
+                    </Grid>
+                </Border>
                 <!-- Su플레이어: 화면을 끌어 이동할 때만 보이는 깔끔한 진행 막대 -->
                 <Border x:Name="SuSeekOverlay" VerticalAlignment="Bottom" Margin="48,0,48,36" Padding="16,10,16,12"
                         CornerRadius="10" Background="#99000000" IsHitTestVisible="False" Visibility="Collapsed">
