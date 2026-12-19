@@ -192,6 +192,18 @@ public class Audio : NotifyPropertyChanged
             Task.Run(() => Initialize(false)); // TBR: might cause deadlock in UI #693
         }
     }
+    /// <summary>Su: 출력 장치를 바꾸고, 새 장치로 실제로 바뀔 때까지 기다림 (UI 스레드를 막지 않음)</summary>
+    public Task SetDeviceAsync(AudioEngine.AudioEndpoint value)
+    {
+        value ??= Engine.Audio.DefaultDevice;
+        if (value == _Device)
+            return Task.CompletedTask;
+
+        _Device = value;
+        RaiseUI(nameof(Device));
+
+        return Task.Run(() => Initialize(false));
+    }
     internal AudioEngine.AudioEndpoint _Device = Engine.Audio.DefaultDevice;
     #endregion
 

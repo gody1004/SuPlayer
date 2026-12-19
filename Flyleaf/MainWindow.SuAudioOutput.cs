@@ -6,21 +6,35 @@ using FlyleafLib;
 namespace Flyleaf;
 
 // Su플레이어: 제목줄 "Su플레이어" 옆에 지금 소리가 나가는 곳이 스피커인지 헤드셋인지 표시
+// 소리는 헤드셋이 연결돼 있을 때만 켬: 연결되면 켜고, 빠지면 바로 무음 (스피커로 새어 나가지 않게)
+// 그 사이에 직접 켜고 끈 것(M 키, 볼륨)은 헤드셋을 꽂거나 뺄 때까지 그대로 둠
 public partial class MainWindow
 {
+    bool suHeadsetOn;
+
     void InitializeSuAudioOutput()
     {
+        Player.Audio.Mute = true; // 헤드셋이 확인되기 전에는 항상 무음
         if (Engine.Audio == null || Engine.Audio.Failed) { AudioOutputText.Text = ""; return; }
         if (Engine.Audio is INotifyPropertyChanged engineAudio)
             engineAudio.PropertyChanged += (_, _) => Dispatcher.BeginInvoke(ApplySuPreferredOutput);
         // 헤드셋을 꽂거나 빼면(장치 목록이 바뀌면) 다시 고름
-        Engine.Audio.Devices.CollectionChanged += (_, _) => Dispatcher.BeginInvoke(ApplySuPreferredOutput);
+        Engine.Audio.Devices.CollectionChanged += (_, e) =>
+        {
+            // 듣던 헤드셋이 빠지면 스피커로 넘어가기 전에 바로 무음
+            if (suHeadsetOn && e.OldItems is { } gone && gone.OfType<AudioEngine.AudioEndpoint>().Any(d => d.Id == Player.Audio.Device?.Id))
+            {
+                suHeadsetOn = false;
+                Player.Audio.Mute = true;
+            }
+            Dispatcher.BeginInvoke(ApplySuPreferredOutput);
+        };
         Player.Audio.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(Player.Audio.Device)) Dispatcher.BeginInvoke(UpdateSuAudioOutput); };
         ApplySuPreferredOutput();
     }
 
     // 기본 출력: 헤드셋(헤드폰)이 연결돼 있으면 헤드셋, 없을 때만 스피커(Windows 기본 장치)
-    void ApplySuPreferredOutput()
+    async void ApplySuPreferredOutput()
     {
         try
         {
@@ -30,14 +44,20 @@ public partial class MainWindow
             var headset = devices.Where(d => d.Id != "0")
                 .Select(d => (device: d, rank: AudioEndpointForm.HeadsetRank(d.Id, d.Name)))
                 .Where(x => x.rank > 0).OrderBy(x => x.rank).Select(x => x.device).FirstOrDefault();
+            bool connected = headset != null && !suHeadsetOn, disconnected = headset == null && suHeadsetOn;
+            suHeadsetOn = headset != null;
+            if (disconnected) Player.Audio.Mute = true;
+
             var target = headset ?? Engine.Audio.DefaultDevice;
             if (Player.Audio.Device?.Id != target.Id)
             {
                 var player = Player;
                 // 장치 전환은 UI 스레드에서 하면 멈출 수 있어 백그라운드에서 (FlyleafLib 권장 방식)
-                Task.Run(() => { try { player.Audio.Device = target; } catch { } });
                 if (headset != null) MediaElement.ShowOSD($"헤드셋으로 출력: {headset.Name}");
+                await Task.Run(async () => { try { await player.Audio.SetDeviceAsync(target); } catch { } });
             }
+            // 헤드셋으로 다 바뀐 뒤에 소리를 켬. 그새 다시 빠졌으면 그대로 무음
+            if (connected && suHeadsetOn) Player.Audio.Mute = false;
         }
         catch { }
         UpdateSuAudioOutput();
