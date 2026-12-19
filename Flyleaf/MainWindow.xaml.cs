@@ -956,6 +956,7 @@ public partial class MainWindow : Window
     internal void ActivateFromTray()
     {
         RestoreFromTray(); // Su: X로 숨겨 둔 창이면 그대로 다시 보여 줌
+        if (!IsVisible) Show(); // Su: 어떤 이유로 숨어 있었든 반드시 보이게
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
         MediaElement.FocusPlayback();

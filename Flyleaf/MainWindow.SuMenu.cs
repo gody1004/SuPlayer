@@ -22,6 +22,7 @@ public partial class MainWindow
         var delete = Item("", "데이터 지우기 (휴지통)", canDelete ? DeleteCurrentFile : null, gesture: "Del");
         delete.SetResourceReference(ForegroundProperty, "FlyleafME.ErrorBrush");
         menu.Items.Add(delete);
+        AddSendToFolderItems(menu, canDelete);
         menu.Items.Add(Divider());
 
         // ── 오디오 출력 ──

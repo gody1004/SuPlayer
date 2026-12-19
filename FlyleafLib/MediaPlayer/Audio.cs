@@ -122,11 +122,8 @@ public class Audio : NotifyPropertyChanged
     /// </summary>
     public int Volume
     {
-        get
-        {
-            lock (locker)
-                return sourceVoice == null || Mute ? _Volume : (int) ((decimal)sourceVoice.Volume * 100);
-        }
+        // Su: 화면(UI) 스레드가 자주 읽으므로 locker를 기다리지 않음 (장치를 여는 동안 앱이 멈추는 원인이었음)
+        get => _Volume;
         set
         {
             if (value > Config.Audio.VolumeMax || value < 0)
@@ -139,13 +136,9 @@ public class Audio : NotifyPropertyChanged
                 _Volume = value;
                 Mute = false;
             }
-            else
-            {
-                if (sourceVoice != null)
-                    sourceVoice.Volume = Math.Max(0, value / 100.0f);
-            }
 
             Set(ref _Volume, value, false);
+            ApplyVoiceVolume();
         }
     }
     int _Volume;
@@ -158,16 +151,29 @@ public class Audio : NotifyPropertyChanged
         get => mute;
         set
         {
-            lock (locker)
-            {
-                if (sourceVoice != null)
-                    sourceVoice.Volume = value ? 0 : _Volume / 100.0f;
-            }
-
             Set(ref mute, value, false);
+            ApplyVoiceVolume();
         }
     }
     private bool mute = false;
+
+    /// <summary>Su: 지금 볼륨·음소거를 소리 출력에 적용. 다른 스레드가 장치를 여는 중이면 기다리지 않고 끝난 뒤 적용.</summary>
+    void ApplyVoiceVolume()
+    {
+        if (Monitor.TryEnter(locker))
+        {
+            try { Apply(); }
+            finally { Monitor.Exit(locker); }
+        }
+        else
+            Task.Run(() => { lock (locker) Apply(); });
+
+        void Apply()
+        {
+            if (sourceVoice != null)
+                sourceVoice.Volume = mute ? 0 : Math.Max(0, _Volume / 100.0f);
+        }
+    }
 
     /// <summary>
     /// <para>Audio player's current device (available devices can be found on <see cref="Engine.Audio"/>)/></para>

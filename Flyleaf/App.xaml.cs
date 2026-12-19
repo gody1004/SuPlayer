@@ -161,11 +161,29 @@ public partial class App : Application
         }
     }
 
-    bool QueueLaunch(LaunchRequest request)
+    // Su: 화면 스레드가 정말 받았는지 확인하고 답함 (전에는 멈춰 있어도 "열겠다"고 답해서, 다시 실행해도 아무 일이 없었음)
+    async Task<LaunchReply> QueueLaunch(LaunchRequest request)
     {
-        if (exiting || Dispatcher.HasShutdownStarted) return false;
-        Dispatcher.BeginInvoke(new Action(() => OpenLaunch(request)));
-        return true;
+        if (Dispatcher.HasShutdownStarted) return LaunchReply.ShuttingDown;
+        if (!started) return LaunchReply.Starting;
+        bool open = !exiting;
+        var operation = Dispatcher.BeginInvoke(new Action(() => { if (open) OpenLaunch(request); }));
+        await Task.WhenAny(operation.Task, Task.Delay(TimeSpan.FromSeconds(3))).ConfigureAwait(false);
+        if (operation.Abort()) return LaunchReply.Hung; // 3초 동안 시작도 못 함 (취소했으니 나중에 열리지 않음)
+        if (operation.Status == System.Windows.Threading.DispatcherOperationStatus.Aborted) return LaunchReply.ShuttingDown;
+        return open ? LaunchReply.Accepted : LaunchReply.Busy;
+    }
+
+    volatile bool started;
+
+    void LogStartup(string text)
+    {
+        try
+        {
+            Directory.CreateDirectory(SettingsDirectory);
+            File.AppendAllText(Path.Combine(SettingsDirectory, "SuPlayer.Startup.log"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {text}{Environment.NewLine}");
+        }
+        catch { }
     }
 
     async void OpenLaunch(LaunchRequest request)
@@ -296,10 +314,11 @@ public partial class App : Application
             instance = SingleInstance.ForCurrentSession();
             if (!instance.TryAcquire())
             {
-                if (instance.ForwardAsync(launch).GetAwaiter().GetResult()) { Shutdown(); return; }
-                if (!instance.TryAcquire())
+                var delivered = instance.DeliverOrTakeOver(launch, hungLimit: TimeSpan.FromSeconds(8), waitLimit: TimeSpan.FromSeconds(30), LogStartup);
+                if (delivered == true) { Shutdown(); return; }
+                if (delivered == null)
                 {
-                    MessageBox.Show("실행 중인 Su플레이어가 응답하지 않습니다.", "Su플레이어", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    MessageBox.Show("켜져 있는 Su플레이어가 종료 확인을 기다리고 있거나 끌 수 없는 상태입니다.\n\n종료 확인 창이 떠 있으면 먼저 답해 주세요.", "Su플레이어", MessageBoxButton.OK, MessageBoxImage.Warning);
                     Shutdown(1);
                     return;
                 }
@@ -332,6 +351,7 @@ public partial class App : Application
         UpdateTray();
         base.OnStartup(e);
         OpenLaunch(launch);
+        started = true;
         if (store.LoadError != null)
             MessageBox.Show(MainWindow, $"불러오지 못한 설정은 기본값으로 사용합니다.\n\n{store.LoadError}",
                 "설정 불러오기 실패", MessageBoxButton.OK, MessageBoxImage.Warning);

@@ -661,11 +661,11 @@ internal static class Program
         using var primary = new Flyleaf.SingleInstance(name);
         Check(primary.TryAcquire(), "The first launch could not acquire the instance mutex");
         var arrived = new TaskCompletionSource<Flyleaf.LaunchRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
-        primary.Listen(payload => { arrived.TrySetResult(payload); return true; });
+        primary.Listen(payload => { arrived.TrySetResult(payload); return Task.FromResult(Flyleaf.LaunchReply.Accepted); });
         bool delivered = Task.Run(async () =>
         {
             using var secondary = new Flyleaf.SingleInstance(name);
-            return !secondary.TryAcquire() && await secondary.ForwardAsync(request);
+            return !secondary.TryAcquire() && await secondary.ForwardAsync(request) == Flyleaf.LaunchReply.Accepted;
         }).GetAwaiter().GetResult();
         Check(delivered && arrived.Task.IsCompletedSuccessfully &&
             arrived.Task.Result.Inputs.SequenceEqual(request.Inputs) && arrived.Task.Result.NewWindow && arrived.Task.Result.StartMinimized,

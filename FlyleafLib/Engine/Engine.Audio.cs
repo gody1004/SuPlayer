@@ -114,85 +114,106 @@ public class AudioEngine : CallbackBase, IMMNotificationClient, INotifyPropertyC
 
         } catch { Failed = true; }
     }
+
+    int refreshPending;
+
+    // Su: Windows의 장치 변경 알림 안에서는 절대 기다리지 않음.
+    // XAudio2가 장치를 열 때 이 알림이 끝나기를 기다리므로, 여기서 UI 스레드를 기다리면 앱 전체가 멈춤
+    // (장치 열기 → 알림 → UI 스레드 → Audio.locker → 장치 열기).
     private void RefreshDevices()
     {
-        UIInvokeIfRequired(() => // UI Required?
+        if (Interlocked.Exchange(ref refreshPending, 1) == 1)
+            return; // 곧 다시 읽을 예정
+
+        Task.Run(() =>
         {
-            lock (locker)
-            {
-                List<AudioEndpoint> curs     = [];
-                List<AudioEndpoint> removed  = [];
-
-                lock (lockDevices)
-                {
-                    var devices = deviceEnum.EnumAudioEndpoints(DataFlow.Render, DeviceStates.Active);
-                    foreach(var device in devices)
-                    {
-                        curs.Add(new () { Id = device.Id, Name = device.FriendlyName });
-                        device.Dispose();
-                    }
-                    
-                    foreach(var cur in curs)
-                    {
-                        bool exists = false;
-                        foreach (var device in Devices)
-                            if (cur.Id == device.Id)
-                                { exists = true; break; }
-
-                        if (!exists)
-                        {
-                            Engine.Log.Info($"Audio device {cur} added");
-                            Devices.Add(cur);
-                        }
-                    }
-
-                    foreach (var device in Devices)
-                    {
-                        if (device.Id == "0") // Default
-                            continue;
-
-                        bool exists = false;
-                        foreach(var cur in curs)
-                            if (cur.Id == device.Id)
-                                { exists = true; break; }
-
-                        if (!exists)
-                        {
-                            Engine.Log.Info($"Audio device {device} removed");
-                            removed.Add(device);
-                        }
-                    }
-
-                    foreach(var device in removed)
-                        Devices.Remove(device);
-                }
-
-                var defaultDevice =  deviceEnum.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                if (defaultDevice != null)
-                {
-                    if (CurrentDevice.Id != defaultDevice.Id)
-                    {
-                        CurrentDevice.Id    = defaultDevice.Id;
-                        CurrentDevice.Name  = defaultDevice.FriendlyName;
-                        PropertyChanged?.Invoke(this, new(nameof(CurrentDevice)));
-                    }
-                    
-                    defaultDevice.Dispose();
-                }
-
-                // Fall back to DefaultDevice *Non-UI thread otherwise will freeze (not sure where and why) during xaudio.Dispose()
-                if (removed.Count > 0)
-                    Task.Run(() =>
-                    {
-                        foreach(var device in removed)
-                        {
-                            foreach(var player in Engine.Players)
-                                if (player.Audio.Device == device)
-                                    player.Audio.Device = DefaultDevice;
-                        }
-                    });
-            }
+            Interlocked.Exchange(ref refreshPending, 0);
+            try { ReadDevices(); }
+            catch (Exception e) { Engine.Log.Error($"Audio devices refresh failed ({e.Message})"); }
         });
+    }
+    private void ReadDevices()
+    {
+        lock (locker)
+        {
+            List<AudioEndpoint> curs = [];
+            foreach (var device in deviceEnum.EnumAudioEndpoints(DataFlow.Render, DeviceStates.Active))
+            {
+                curs.Add(new() { Id = device.Id, Name = device.FriendlyName });
+                device.Dispose();
+            }
+
+            string defaultId = null, defaultName = null;
+            try
+            {
+                using var defaultDevice = deviceEnum.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                defaultId   = defaultDevice?.Id;
+                defaultName = defaultDevice?.FriendlyName;
+            }
+            catch { } // 남은 출력 장치가 없음
+
+            UI(() => ApplyDevices(curs, defaultId, defaultName));
+        }
+    }
+    private void ApplyDevices(List<AudioEndpoint> curs, string defaultId, string defaultName)
+    {
+        List<AudioEndpoint> removed  = [];
+
+        lock (lockDevices)
+        {
+            foreach(var cur in curs)
+            {
+                bool exists = false;
+                foreach (var device in Devices)
+                    if (cur.Id == device.Id)
+                        { exists = true; break; }
+
+                if (!exists)
+                {
+                    Engine.Log.Info($"Audio device {cur} added");
+                    Devices.Add(cur);
+                }
+            }
+
+            foreach (var device in Devices)
+            {
+                if (device.Id == "0") // Default
+                    continue;
+
+                bool exists = false;
+                foreach(var cur in curs)
+                    if (cur.Id == device.Id)
+                        { exists = true; break; }
+
+                if (!exists)
+                {
+                    Engine.Log.Info($"Audio device {device} removed");
+                    removed.Add(device);
+                }
+            }
+
+            foreach(var device in removed)
+                Devices.Remove(device);
+        }
+
+        if (defaultId != null && CurrentDevice.Id != defaultId)
+        {
+            CurrentDevice.Id    = defaultId;
+            CurrentDevice.Name  = defaultName;
+            PropertyChanged?.Invoke(this, new(nameof(CurrentDevice)));
+        }
+
+        // Fall back to DefaultDevice *Non-UI thread otherwise will freeze (not sure where and why) during xaudio.Dispose()
+        if (removed.Count > 0)
+            Task.Run(() =>
+            {
+                foreach(var device in removed)
+                {
+                    foreach(var player in Engine.Players)
+                        if (player.Audio.Device == device)
+                            player.Audio.Device = DefaultDevice;
+                }
+            });
     }
     
     public void OnDeviceStateChanged(string pwstrDeviceId, int newState) => RefreshDevices();

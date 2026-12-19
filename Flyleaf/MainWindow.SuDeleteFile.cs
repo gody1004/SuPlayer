@@ -12,7 +12,7 @@ public partial class MainWindow
 
     async void DeleteCurrentFile()
     {
-        if (deletingFile || playlistDisposed) return;
+        if (deletingFile || sendingFile || playlistDisposed) return;
         var queue = MediaElement.Queue;
         var source = queue.CurrentSource;
         var path = source?.Input ?? Player.Playlist.Url;
