@@ -19,7 +19,7 @@ public sealed record AiCue(TimeSpan Start, TimeSpan End, string Text);
 /// 말소리 구간만 잘라 하나씩 받아쓴다 (이 모델은 시각 정보를 배우지 않아서, 시각은 구간 검출이 정함).
 /// 그래픽카드(Vulkan)가 있으면 그걸로, 없으면 CPU로 돈다.
 /// </summary>
-public sealed class AiSubtitleEngine : IDisposable
+public sealed class AiSubtitleEngine : IAsyncDisposable
 {
     public static string ModelDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SuPlayer", "AI");
     public static string WhisperModelPath => Path.Combine(ModelDir, "ggml-anime-whisper.bin");
@@ -265,12 +265,15 @@ public sealed class AiSubtitleEngine : IDisposable
         return text;
     }
 
-    public void Dispose()
+    /// <summary>
+    /// 취소한 받아쓰기는 안쪽에서 잠깐 더 돌고 있을 수 있다. 그때 바로 Dispose 하면 예외가 나므로 끝나길 기다렸다가 정리한다.
+    /// </summary>
+    public async ValueTask DisposeAsync()
     {
+        await whisper.DisposeAsync();
+        await whisperBeam.DisposeAsync();
         vad.Dispose();
         vadFactory.Dispose();
-        whisper.Dispose();
-        whisperBeam.Dispose();
         factory.Dispose();
     }
 }

@@ -69,7 +69,7 @@ public sealed class AiSubtitleSession : IDisposable
             Report("AI 자막: 처음 한 번 번역 모델을 받아요 (약 7GB)");
             await AiTranslator.EnsureModelAsync(s => Report("AI 자막: " + s), ct);
         }
-        if (translator != null && translator.IsSmall != wantSmall) { translator.Dispose(); translator = null; }
+        if (translator != null && translator.IsSmall != wantSmall) { var old = translator; translator = null; old.Dispose(); }
         if (translator == null)
         {
             Report(wantSmall ? "AI 자막: 게임 중이라 가벼운 번역 모델로 바꾸는 중…" : "AI 자막: 번역 모델 불러오는 중…");
@@ -89,6 +89,17 @@ public sealed class AiSubtitleSession : IDisposable
     // 엔진(모델)은 무거워서 하나만 띄워 두고 여러 영상이 차례로 쓴다
     static AiSubtitleEngine? engine;
     static readonly SemaphoreSlim engineGate = new(1, 1);
+
+    /// <summary>
+    /// 엔진을 정리한다 (engineGate 안에서 부름). 먼저 떼어 내서, 정리하다 실패해도 반쯤 닫힌 엔진을 다음 영상이 다시 쓰지 않게 한다.
+    /// </summary>
+    static async Task ReleaseEngineAsync()
+    {
+        if (engine is not { } old) return;
+        engine = null;
+        try { await old.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30)); }
+        catch (Exception e) { Log("받아쓰기 엔진 정리 실패: " + e); }
+    }
 
     public AiSubtitleSession(string input, TimeSpan duration)
     {
@@ -211,8 +222,7 @@ public sealed class AiSubtitleSession : IDisposable
                 Done = true;
                 Save();
                 // 받아쓰기가 끝났으면 그래픽 메모리를 번역에 양보
-                engine?.Dispose();
-                engine = null;
+                await ReleaseEngineAsync();
             }
             finally { engineGate.Release(); }
         }
