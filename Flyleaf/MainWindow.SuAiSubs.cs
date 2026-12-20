@@ -8,7 +8,8 @@ namespace Flyleaf;
 
 // Su플레이어: AI 한글 자막. anime-whisper 로 일본어 소리를 받아쓰고, 내 컴퓨터의 번역 AI(Qwen3)로 한국어로 옮겨 자막 자리에 띄운다.
 //  - 오른쪽 클릭 메뉴 '자막 → AI 한글 자막' 로 켜고 끔. 켜 두면 다음 영상에도 계속 적용.
-//  - 보는 위치부터 앞쪽으로 만들어 가고(재생보다 훨씬 빠름), 창을 닫아도 트레이에서 끝까지 만듦.
+//  - 보는 위치부터 앞쪽으로 만들어 가고(재생보다 훨씬 빠름), 창을 닫아도 트레이에서 끝까지 만듦(받아쓰기를 먼저 다 하고 번역).
+//  - 이 영상을 보는 중이 아닐 때 다른 프로그램에서 영상(유튜브 등)이 재생되면, 모델을 내리고 쉬었다가 이어서 만듦.
 //  - 다 만들면 영상 옆에 같은 이름의 .srt 로 저장하고, 다음부터는 그 파일로 엶. 다른 영상을 열면 앞 영상은 그만두고 새 영상을 시작.
 public partial class MainWindow
 {
@@ -79,6 +80,7 @@ public partial class MainWindow
         }
         var t = TimeSpan.FromTicks(Player.CurTime);
         aiSession.Background = suHiddenToTray; // 트레이에 있으면 보는 위치와 상관없이 끝까지 만듦
+        aiSession.Watching = Player.IsPlaying && !suHiddenToTray; // 보는 중이 아니면, 다른 영상이 재생되는 동안 쉼
         aiSession.EnsureWorking(t);
         var text = aiSession.TextAt(t) ?? "";
         if (text != aiLastShown)
@@ -127,6 +129,7 @@ public partial class MainWindow
         if (!Settings.AiSubtitles || aiSession == null) return name;
         int all = aiSession.CueCount, done = aiSession.TranslatedCount;
         if (aiSession.Done && done >= all) return name + " · 다 만듦";
+        if (aiSession.Paused) return $"{name} · 다른 영상 재생 중이라 쉼 · 받아쓰기 {aiSession.Progress:P0} · 번역 {done}/{all}";
         return $"{name} · 받아쓰기 {aiSession.Progress:P0} · 번역 {done}/{all}";
     }
 }

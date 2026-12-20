@@ -53,6 +53,22 @@ public sealed class AiSubtitleSession : IDisposable
 
     /// <summary>게임을 하면서 보는 중일 때만 보는 위치 조금 앞까지로 제한 (그래픽카드를 나눠 쓰려고). 그 밖에는 끝까지 쭉 만든다.</summary>
     bool NearOnly => GpuLoad.Busy && !background;
+
+    /// <summary>창을 띄워 이 영상을 재생하며 보는 중. 이때는 다른 영상이 돌고 있어도 자막을 계속 만든다</summary>
+    public bool Watching { get => watching; set => watching = value; }
+    volatile bool watching;
+
+    /// <summary>다른 프로그램에서 영상을 보는 중이라 모델을 내리고 쉬는 중</summary>
+    public bool Paused => paused;
+    volatile bool paused;
+    volatile CancellationTokenSource pauseCts = new();
+
+    /// <summary>
+    /// 트레이에서 만들 때는 받아쓰기를 먼저 다 하고 번역한다. 두 모델이 같이 올라가지 않아 그래픽 메모리가 넘치지 않고,
+    /// 번역도 여러 줄씩 모아서 하게 된다 (1줄이나 8줄이나 걸리는 시간이 비슷함). 받아쓰기가 실패했으면 된 데까지 번역.
+    /// </summary>
+    bool TranscribeFirst => background && !Done && !transcribeFailed;
+    volatile bool transcribeFailed;
     readonly CancellationTokenSource life = new();
 
     static AiTranslator? translator;
@@ -170,8 +186,12 @@ public sealed class AiSubtitleSession : IDisposable
     {
         if (disposed) return;
         lastPosition = position;
+        // 모델을 내려받는 중에는 멈추지 않음 (멈추면 처음부터 다시 받아야 함)
+        bool hold = OtherVideo.Playing && !watching && AiSubtitleEngine.ModelsReady;
+        if (hold && !paused) Pause();
+        else if (!hold && paused) Resume();
         translateWorker ??= Task.Run(() => TranslateLoop(life.Token));
-        if (Done) return;
+        if (Done || paused) return;
         bool running = worker is { IsCompleted: false };
         if (running)
         {
@@ -181,6 +201,37 @@ public sealed class AiSubtitleSession : IDisposable
         }
         else if (DateTime.UtcNow < retryAfter) return;   // 실패했으면 잠시 쉬었다가
         Restart(position);
+    }
+
+    /// <summary>하던 일을 멈추고 모델을 모두 내려서 그래픽 메모리를 비운다. 만든 데까지는 저장돼 있어서 이어서 할 수 있다.</summary>
+    void Pause()
+    {
+        paused = true;
+        pauseCts.Cancel();
+        cts?.Cancel();
+        if (!Finished) Report("AI 자막: 다른 영상을 보는 동안 쉬어요");
+        var running = worker;
+        Task.Run(async () =>
+        {
+            try
+            {
+                if (running != null) try { await running; } catch { }
+                await engineGate.WaitAsync();
+                try { if (paused) await ReleaseEngineAsync(); }
+                finally { engineGate.Release(); }
+                await translatorGate.WaitAsync();
+                try { if (paused) { var old = translator; translator = null; old?.Dispose(); } }
+                finally { translatorGate.Release(); }
+            }
+            catch (Exception e) { Log(e.ToString()); }
+        });
+    }
+
+    void Resume()
+    {
+        pauseCts = new CancellationTokenSource();
+        paused = false;
+        if (!Finished) Report("AI 자막: 이어서 만들어요");
     }
 
     void Restart(TimeSpan position)
@@ -224,10 +275,12 @@ public sealed class AiSubtitleSession : IDisposable
                     await engine.TranscribeAsync(Input, gap.A, gap.B, AddCue, p =>
                     {
                         frontier = p;
+                        transcribeFailed = false;
                         // 받아쓰기는 번역보다 훨씬 빠르다. 보는 위치 뒤로 번역 안 된 줄이 쌓이면 그래픽카드를 번역에 양보
                         // 게임하면서 보는 중이면 보는 위치보다 3분 넘게 앞섰을 때 쉼
                         // 게임 중엔 그래픽카드가 모자라서, 보는 위치보다 30초 넘게 앞섰고 번역 안 된 줄이 6줄 넘으면 번역이 따라올 때까지 쉼
-                        while (!ct.IsCancellationRequested &&
+                        // 받아쓰기부터 다 하는 중(트레이)이면 번역을 기다리지 않음
+                        while (!ct.IsCancellationRequested && !TranscribeFirst &&
                                (UntranslatedAhead() > 36 || (NearOnly && p > lastPosition + LookAhead) ||
                                 (GpuLoad.Busy && p > lastPosition + TimeSpan.FromSeconds(30) && UntranslatedAhead() > 6)))
                             Thread.Sleep(250);
@@ -248,6 +301,7 @@ public sealed class AiSubtitleSession : IDisposable
         catch (Exception e)
         {
             retryAfter = DateTime.UtcNow + TimeSpan.FromSeconds(60);
+            transcribeFailed = true;
             Save();
             Log(e.ToString()); Report("AI 자막을 만들 수 없어요: " + e.Message);
         }
@@ -262,7 +316,7 @@ public sealed class AiSubtitleSession : IDisposable
         // 번역 모델은 무거워서(7GB) 불러오는 데 시간이 걸린다. 첫 줄을 기다리지 말고 영상 열자마자 미리 불러 둠
         try
         {
-            if (!Finished)   // 이미 다 만든 영상이면 무거운 모델을 부를 필요 없음
+            if (!Finished && !paused && !TranscribeFirst)   // 이미 다 만든 영상이면 무거운 모델을 부를 필요 없음
             {
             await translatorGate.WaitAsync(ct);
             try
@@ -276,8 +330,15 @@ public sealed class AiSubtitleSession : IDisposable
         catch (Exception e) { Log(e.ToString()); }
         while (!ct.IsCancellationRequested)
         {
+            var pause = pauseCts.Token;
             try
             {
+                if ((paused && !Finished) || TranscribeFirst)
+                {
+                    if (!paused && translator != null) await ReleaseTranslatorAsync(ct);   // 받아쓰기에 그래픽 메모리를 양보
+                    await Task.Delay(300, ct);
+                    continue;
+                }
                 bool busy = GpuLoad.Busy;   // 게임 중이면 문맥을 줄이고 다듬기는 쉼
                 int beforeN = busy ? 3 : 10, afterN = busy ? 5 : 15;
                 List<AiCue> batch; AiTranslator.Context context; bool refine = false, allDone;
@@ -335,17 +396,20 @@ public sealed class AiSubtitleSession : IDisposable
 
                 string[] ko;
                 var watch = System.Diagnostics.Stopwatch.StartNew();
-                await translatorGate.WaitAsync(ct);
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, pause);
+                await translatorGate.WaitAsync(stop.Token);
                 try
                 {
                     await EnsureTranslatorAsync(busy, ct);
+                    stop.Token.ThrowIfCancellationRequested();
                     if (refine)
                     {
                         List<(string, string)> draft;
                         lock (gate) draft = batch.Select(c => (c.Text, korean.GetValueOrDefault(c.Start.Ticks) ?? "")).ToList();
-                        ko = await translator.RefineAsync(draft, context, ct);
+                        ko = await translator!.RefineAsync(draft, context, stop.Token);
                     }
-                    else ko = await translator.TranslateAsync(batch.Select(c => c.Text).ToList(), context, ct);
+                    else ko = await translator!.TranslateAsync(batch.Select(c => c.Text).ToList(), context, stop.Token);
+                    stop.Token.ThrowIfCancellationRequested();   // 도중에 끊긴 번역은 버림
                 }
                 finally { translatorGate.Release(); }
                 Log($@"{(refine ? "다듬기" : "번역")} {batch.Count}줄 {watch.Elapsed.TotalSeconds:0.0}초 (게임 {(busy ? "켜짐" : "꺼짐")}, {batch[0].Start:hh\:mm\:ss}부터, 보는 곳 {lastPosition:hh\:mm\:ss})");
@@ -360,6 +424,7 @@ public sealed class AiSubtitleSession : IDisposable
                     }
                 if (DateTime.UtcNow - lastSave > TimeSpan.FromSeconds(20)) Save();
             }
+            catch (OperationCanceledException) when (pause.IsCancellationRequested && !ct.IsCancellationRequested) { Save(); }   // 쉬는 중
             catch (OperationCanceledException) { return; }
             catch (Exception e)
             {
