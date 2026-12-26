@@ -433,26 +433,29 @@ public partial class FlyleafQueuePanel : UserControl
         while (element != null) { if (element is T match) return match; element = VisualTreeHelper.GetParent(element); }
         return null;
     }
-    void Remove_Click(object sender, RoutedEventArgs e) => DeleteFiles(SelectedSources(Items.SelectedItems.Cast<object>()));
+    void Remove_Click(object sender, RoutedEventArgs e) => DeleteFiles(SelectedSources(Items.SelectedItems.Cast<object>()), confirm: true);
 
-    // Su: 선택한 항목의 실제 파일을 휴지통으로 삭제 (확인 후). 주소 등 파일이 아닌 항목은 목록에서만 뺌.
+    // 우클릭 메뉴는 바로 휴지통으로 보낸다. 주소 등 파일이 아닌 항목은 목록에서만 뺀다.
     bool deletingFiles;
-    async void DeleteFiles(FlyleafQueueSource[] sources)
+    async void DeleteFiles(FlyleafQueueSource[] sources, bool confirm)
     {
         if (deletingFiles || queue == null || sources.Length == 0) return;
         var target = queue;
         var files = sources.Where(source => FlyleafFileDelete.IsLocalFile(source.Input)).Select(source => source.Input).ToArray();
-        string list = string.Join("\n", files.Take(8).Select(System.IO.Path.GetFileName));
-        if (files.Length > 8) list += $"\n… 외 {files.Length - 8}개";
-        string message = files.Length == 0
-            ? $"선택한 {sources.Length}개는 내 컴퓨터의 파일이 아니라서 목록에서만 뺍니다. 계속할까요?"
-            : $"선택한 파일 {files.Length}개를 삭제할까요? (휴지통으로 이동)\n\n{list}" +
-              (sources.Length > files.Length ? $"\n\n파일이 아닌 {sources.Length - files.Length}개는 목록에서만 뺍니다." : "");
         deletingFiles = true;
         try
         {
-            using (FlyleafPopupActivity.Hold(Context?.Player))
+            if (confirm)
+            {
+                string list = string.Join("\n", files.Take(8).Select(System.IO.Path.GetFileName));
+                if (files.Length > 8) list += $"\n… 외 {files.Length - 8}개";
+                string message = files.Length == 0
+                    ? $"선택한 {sources.Length}개는 내 컴퓨터의 파일이 아니라서 목록에서만 뺍니다. 계속할까요?"
+                    : $"선택한 파일 {files.Length}개를 삭제할까요? (휴지통으로 이동)\n\n{list}" +
+                      (sources.Length > files.Length ? $"\n\n파일이 아닌 {sources.Length - files.Length}개는 목록에서만 뺍니다." : "");
+                using var hold = FlyleafPopupActivity.Hold(Context?.Player);
                 if (MessageBox.Show(Window.GetWindow(this), message, "파일 삭제", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.Yes) != MessageBoxResult.Yes) return;
+            }
 
             target.Remove(sources); // 보던 파일이면 다음 항목으로 넘어가서 파일을 놓게 함
             var failed = new List<string>();
@@ -632,7 +635,8 @@ public partial class FlyleafQueuePanel : UserControl
             else
             FlyleafMenuItems.Add(menu, "재생", target.HasPlayer ? () => PlayItem(item) : null).InputGestureText = "Enter";
             // Su: 목록에서 빼는 게 아니라 실제 파일(데이터)을 휴지통으로 삭제
-            FlyleafMenuItems.Add(menu, "선택 파일 삭제 (휴지통)", removable.Length > 0 ? () => DeleteFiles(removable) : null)
+            var deleteLabel = removable.Length > 1 ? $"선택 항목 {removable.Length}개 삭제 (휴지통)" : "선택 파일 삭제 (휴지통)";
+            FlyleafMenuItems.Add(menu, deleteLabel, removable.Length > 0 ? () => DeleteFiles(removable, confirm: false) : null)
                 .InputGestureText = "Delete";
             FlyleafMenuItems.Add(menu, "목록에서만 빼기", removable.Length > 0 ? () => target.Remove(removable) : null);
             if (Context?.MediaElement is { } view && view.IsPanelRegistered("downloads"))

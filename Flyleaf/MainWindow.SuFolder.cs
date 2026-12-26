@@ -71,27 +71,37 @@ public partial class MainWindow
         var queue = MediaElement.Queue;
         queue.ApplyEntries([new FlyleafQueueEntry { Input = file }]);
         MarkSuFolderPlaylist(folder);
-        if (queue.Sources.FirstOrDefault() is { } first) queue.Open(first, play: Player.Config.Playback.AutoPlay);
+        var first = queue.Sources[0];
+        var revision = queue.Revision;
+        queue.Open(first, play: Player.Config.Playback.AutoPlay);
         ShowSuPlaylist();
 
         // 2) 폴더 목록은 뒤에서 읽고, 다 읽히면 재생은 그대로 두고 목록만 폴더 전체로 바꿈 (그동안 다른 파일도 바로 열 수 있게)
-        _ = FinishSuFolderAsync(folder, file, scan);
+        _ = FinishSuFolderAsync(folder, first, revision, scan);
     }
 
-    async Task FinishSuFolderAsync(string folder, string file, Task<string[]> scan)
+    async Task FinishSuFolderAsync(string folder, FlyleafQueueSource first, long revision, Task<string[]> scan)
     {
         try
         {
             var paths = await scan;
             var queue = MediaElement.Queue;
-            if (playlistDisposed || paths.Length <= 1) return;
-            if (!paths.Contains(file, StringComparer.OrdinalIgnoreCase)) paths = [file, .. paths];
-            for (int i = 0; i < 100 && queue.IsOpening && !playlistDisposed; i++) await Task.Delay(50); // 여는 중이면 끝날 때까지 (최대 5초)
-            // 그새 다른 걸 열었거나 작업 중이면 그대로 둠
-            if (playlistDisposed || playlistOperation || suFolder != folder || queue.Sources.Count != 1 ||
-                !string.Equals(queue.Sources[0].Input, file, StringComparison.OrdinalIgnoreCase)) return;
+            await WaitForPlaylistIdleAsync();
+            while (!playlistDisposed && queue.IsOpening && queue.Sources.Count == 1 && queue.Sources[0] == first)
+                await Task.Delay(50);
+            if (playlistDisposed || playlistOperation || suFolder != folder) return;
+            // 폴더를 읽는 동안 첫 파일이 휴지통에 들어갔어도 다음 항목을 잃지 않는다.
+            bool removed = first.SkippedOnOpen && queue.Sources.Count == 0 && queue.Revision == revision + 1;
+            if (!removed && (queue.Sources.Count != 1 || queue.Sources[0] != first)) return;
+            int index = Array.FindIndex(paths, path => string.Equals(path, first.Input, StringComparison.OrdinalIgnoreCase));
+            if (removed && index >= 0) paths = [.. paths.Take(index), .. paths.Skip(index + 1)];
+            if (!removed && index < 0) paths = [first.Input, .. paths];
+            if (!first.SkippedOnOpen && paths.Length <= 1) return;
+            int next = removed ? Math.Max(0, index) : Math.Max(0, index) + 1;
             queue.ReplaceEntries(paths.Select(path => new FlyleafQueueEntry { Input = path }));
             MarkSuFolderPlaylist(folder);
+            if (first.SkippedOnOpen && next < queue.Sources.Count)
+                queue.Open(queue.Sources[next], play: Player.Config.Playback.AutoPlay);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException) { }
     }

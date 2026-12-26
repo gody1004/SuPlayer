@@ -250,6 +250,7 @@ public partial class MainWindow : Window
         InitializeSuAutoClose(); // 멈춘 채 정한 시간이 지나면 자동으로 끄기
         InitializeSuAiSubs();    // AI 자막 (일본어)
         MediaElement.SuCompactMenu = true; // 오른쪽 클릭 메뉴를 간단하게
+        MediaElement.Queue.AutoRecycleMedia = Settings.AutoRecycleMedia;
         suGestures = SuMouseGestures.Attach(MediaElement); // 팟플레이어식 마우스 동작 + 끌어서 이동
         suGestures.SeekDragChanged += () =>
         {
@@ -852,7 +853,9 @@ public partial class MainWindow : Window
     {
         if (Utils.ExtensionsSubtitles.Contains(Utils.GetUrlExtention(e.Input))) return;
         e.Handled = true;
-        await RunPlaylistOperation(() => OpenQueueInputs([e.Input]));
+        if (Settings.AutoRecycleMedia && IsSuLocalMediaFile(e.Input))
+            await RunPlaylistOperation(() => OpenSuFolderOfFile(e.Input));
+        else await RunPlaylistOperation(() => OpenQueueInputs([e.Input]));
     }
 
     async void MediaElement_OpenFilesRequested(object? sender, IReadOnlyList<string> files)

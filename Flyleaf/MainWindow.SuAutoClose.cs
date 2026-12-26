@@ -16,6 +16,7 @@ public partial class MainWindow
     {
         public int AutoCloseMinutes { get; set; } = 1; // 0 = 끔
         public bool AiSubtitles { get; set; }          // AI 자막 (일본어) 켜 둠
+        public bool AutoRecycleMedia { get; set; }
         public List<string> SendFolders { get; set; } = []; // 오른쪽 클릭 → 폴더로 보내기에 나오는 폴더들
     }
 

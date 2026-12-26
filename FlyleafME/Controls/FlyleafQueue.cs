@@ -18,6 +18,7 @@ public sealed class FlyleafQueueSource : NotifyPropertyChanged
     bool current;
     public Guid Id { get; } = Guid.NewGuid();
     public string Input { get; }
+    public bool SkippedOnOpen { get; internal set; }
     public string? UserAgent { get; }
     public string? Referrer { get; }
     internal bool HasHttpOptions => UserAgent != null || Referrer != null;
@@ -98,6 +99,7 @@ public sealed class FlyleafQueue : NotifyPropertyChanged, IDisposable
     FlyleafQueueSource? currentSource, navigationSource, highlightedSource;
     FlyleafQueueChild? navigationChild;
     Request? pending, nextRequest;
+    Request? openedMedia;
     bool issuingOpen, disposed, repeat, navigationFailed;
     bool autoAdvance;
     string message = "";
@@ -110,7 +112,9 @@ public sealed class FlyleafQueue : NotifyPropertyChanged, IDisposable
     bool progressionError, progressionRunning, progressionBuffering;
     internal Func<int>? SlideShowIntervalProvider;
     public long Revision => revision;
-    sealed record Request(FlyleafQueueSource Source, FlyleafQueueChild? Child, bool Play, PlaylistItem? Item = null, bool Automatic = false);
+    sealed record Request(FlyleafQueueSource Source, FlyleafQueueChild? Child, bool Play, PlaylistItem? Item = null, bool Automatic = false,
+        FlyleafAutoRecycle? File = null);
+    public bool AutoRecycleMedia { get; set; }
     public ReadOnlyObservableCollection<FlyleafQueueSource> Sources { get; }
     public FlyleafQueueSource? CurrentSource => currentSource;
     public bool IsOpening => pending != null;
@@ -312,7 +316,22 @@ public sealed class FlyleafQueue : NotifyPropertyChanged, IDisposable
             request = request with { Item = item };
         }
         else SetCurrent(null);
+        request.Source.SkippedOnOpen = false;
+        if (AutoRecycleMedia && request.Child == null && !request.Source.HasHttpOptions)
+            request = request with { File = FlyleafAutoRecycle.Inspect(request.Source.Input) };
         pending = request; Raise(nameof(IsOpening)); Raise(nameof(IsAutoAdvancing)); NotifyNavigation(); SetMessage("Opening " + request.Source.Title + "…");
+        if (request.File is { Small: true })
+        {
+            // Yield between consecutive small files. New navigation or closing cancels the pending deletion.
+            Post(target, () =>
+            {
+                if (!ReferenceEquals(pending, request)) return;
+                if (nextRequest != null) { Complete(request, false, null); return; }
+                if (!AutoRecycleMedia) { pending = null; Start(request with { File = null }); return; }
+                SkipOnOpen(request, recycle: true);
+            });
+            return;
+        }
         try
         {
             if (request.Item != null) target.OpenAsync(request.Item);
@@ -435,6 +454,7 @@ public sealed class FlyleafQueue : NotifyPropertyChanged, IDisposable
     void SetCurrent(FlyleafQueueSource? value)
     {
         if (ReferenceEquals(currentSource, value)) return;
+        openedMedia = null;
         if (value == null) CancelProgression();
         currentSource = value;
         Raise(nameof(CurrentSource)); Raise(nameof(CurrentTitle)); NotifyNavigation();
@@ -499,14 +519,47 @@ public sealed class FlyleafQueue : NotifyPropertyChanged, IDisposable
             NotifyNavigation();
         }
     }
+    void SkipOnOpen(Request request, bool recycle)
+    {
+        int index = sources.IndexOf(request.Source);
+        if (index < 0 || !HasPlayer) return;
+        var next = sources.ElementAtOrDefault(index + 1);
+        request.Source.SkippedOnOpen = true;
+        StopQueuePlayback();
+        long version = generation;
+        bool removed = recycle && request.File?.TryRecycle() == true;
+        if (version != generation || disposed) return;
+        if (removed)
+        {
+            request.Source.PropertyChanged -= SourceChanged;
+            sources.Remove(request.Source);
+            Edited();
+        }
+        NotifyNavigation();
+        SetMessage((removed ? "휴지통으로 이동: " : "건너뜀: ") + request.Source.Title);
+        // Never fall back to the previous entry or wrap an all-invalid queue.
+        if (next != null && version == generation)
+            Start(new Request(next, null, request.Play, Automatic: true));
+    }
     void Complete(Request request, bool success, string? error)
     {
         if (!ReferenceEquals(pending, request)) return;
         pending = null; Raise(nameof(IsOpening));
         if (nextRequest is { } next) { nextRequest = null; Start(next); return; }
         var retained = sources.Contains(request.Source);
+        if (retained && !success && AutoRecycleMedia && request.File != null &&
+            player is { IsDisposed: false, Status: Status.Failed } && error != "Cancelled")
+        {
+            SkipOnOpen(request, FlyleafAutoRecycle.InvalidMedia(error));
+            return;
+        }
         success = success && retained; navigationFailed = !success;
-        if (success) { SetCurrent(request.Source); UpdateChildren(); }
+        if (success)
+        {
+            SetCurrent(request.Source);
+            openedMedia = request.File == null ? null : request;
+            UpdateChildren();
+        }
         SetMessage(success || !retained ? "" : error ?? "이 소스를 열 수 없습니다.");
         if (success && request.Item == null && request.Child != null)
         {
@@ -627,7 +680,18 @@ public sealed class FlyleafQueue : NotifyPropertyChanged, IDisposable
         Post(sender, () =>
         {
             if (version != generation) return;
-            if (e.Error != null) { progressionError = true; slideTimer.Stop(); return; }
+            if (e.Error != null)
+            {
+                progressionError = true;
+                slideTimer.Stop();
+                // A timeout or a device fault must not delete a valid file. Only
+                // advance on a startup error, never on a mid-playback interruption.
+                if (AutoRecycleMedia && openedMedia is { } opened && pending == null &&
+                    opened.Source == currentSource && player is { CurTime: 0, ReversePlayback: false } &&
+                    !e.Error.Equals("Cancelled", StringComparison.OrdinalIgnoreCase))
+                    SkipOnOpen(opened, FlyleafAutoRecycle.InvalidMedia(e.Error));
+                return;
+            }
             UpdateProgression();
         });
     }

@@ -57,7 +57,9 @@ public static class FlyleafFileDelete
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SHFileOperation(ref ShFileOperation operation);
 
-    public static string? SendToRecycleBin(string path)
+    public static string? SendToRecycleBin(string path) => SendToRecycleBin(path, automatic: false);
+
+    internal static string? SendToRecycleBin(string path, bool automatic)
     {
         const uint FO_DELETE = 3;
         const ushort FOF_SILENT = 0x4, FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_NOERRORUI = 0x400;
@@ -67,6 +69,9 @@ public static class FlyleafFileDelete
             pFrom = path + "\0\0",
             fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
         };
+        // 자동 처리 중에는 휴지통을 사용할 수 없는 파일의 영구 삭제를 묵인하지 않는다.
+        const ushort FOF_WANTNUKEWARNING = 0x4000;
+        if (automatic) operation.fFlags |= FOF_WANTNUKEWARNING;
         int result = SHFileOperation(ref operation);
         if (result != 0) return $"오류 코드 0x{result:X} (다른 프로그램이 파일을 쓰고 있을 수 있습니다)";
         return operation.fAnyOperationsAborted ? "삭제가 취소되었습니다" : null;

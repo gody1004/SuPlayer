@@ -88,7 +88,8 @@ public partial class MainWindow
         Player.OpenCompleted -= ResumeOpenCompleted;
         var resume = suPendingResume;
         suPendingResume = null;
-        if (!e.Success || resume == null || resume.Position <= 0) return;
+        if (!e.Success || resume == null || resume.Position <= 0 ||
+            !string.Equals(FlyleafLib.Utils.FixFileUrl(resume.Input), e.Url, StringComparison.OrdinalIgnoreCase)) return;
         Dispatcher.BeginInvoke(() =>
         {
             if (Player.CanPlay) Player.SeekAccurate((int)(resume.Position / 10_000));

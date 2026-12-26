@@ -5,17 +5,24 @@ using Flyleaf.Controls.WPF;
 
 namespace Flyleaf;
 
-// Su플레이어: 보던 중 Del → 확인 창 → 휴지통 이동 후 다음 항목으로 넘김
+// Del 키는 확인 후, 우클릭 메뉴는 메뉴를 열 때 보던 파일만 바로 휴지통으로 보낸다.
 public partial class MainWindow
 {
     bool deletingFile;
 
-    async void DeleteCurrentFile()
+    void DeleteCurrentFile() => DeleteCurrentFile(menuPath: null);
+
+    async void DeleteCurrentFile(string? menuPath)
     {
         if (deletingFile || sendingFile || playlistDisposed) return;
         var queue = MediaElement.Queue;
         var source = queue.CurrentSource;
         var path = source?.Input ?? Player.Playlist.Url;
+        if (menuPath != null && menuPath != path)
+        {
+            MediaElement.ShowOSD("재생 중인 파일이 바뀌어 삭제하지 않았습니다");
+            return;
+        }
         if (!FlyleafFileDelete.IsLocalFile(path))
         {
             MediaElement.ShowOSD("지울 수 있는 로컬 파일이 아닙니다");
@@ -26,9 +33,12 @@ public partial class MainWindow
         deletingFile = true;
         try
         {
-            var answer = MessageBox.Show(this, $"지금 보던 파일을 삭제할까요? (휴지통으로 이동)\n\n{name}\n{Path.GetDirectoryName(path)}",
-                "파일 삭제", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.Yes);
-            if (answer != MessageBoxResult.Yes) return;
+            if (menuPath == null)
+            {
+                var answer = MessageBox.Show(this, $"지금 보던 파일을 삭제할까요? (휴지통으로 이동)\n\n{name}\n{Path.GetDirectoryName(path)}",
+                    "파일 삭제", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.Yes);
+                if (answer != MessageBoxResult.Yes) return;
+            }
 
             var error = await FlyleafFileDelete.SendToRecycleBinWithSubtitlesAsync(path!);
             if (playlistDisposed) return;
