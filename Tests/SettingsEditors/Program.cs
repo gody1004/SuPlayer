@@ -2,6 +2,7 @@ using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -43,7 +44,7 @@ internal static class Program
         Check(FlyleafPluginOptionDescriptions.Describe("Example", "Code", "001", typeof(string)).Kind == FlyleafPluginOptionKind.Text, "String incorrectly inferred as number");
         Check(FlyleafPluginOptionDescriptions.Describe("Example", "Mode", "Dark", typeof(FlyleafTheme)).Choices!.Contains("System"), "Declared enum choices missing");
         var batch = FlyleafPluginOptionDescriptions.Describe("YTDLP", "PlaylistBatchSize", "20", null);
-        Check(batch.Minimum == 1 && batch.Maximum == 500 && batch.Unit == "items", "YTDLP range/units lost");
+        Check(batch.Minimum == 1 && batch.Maximum == 500 && batch.Unit == "개", "YTDLP range/units lost");
         Check(FlyleafPluginOptionDescriptions.Describe("YTDLP", "BrowserCookiesSource", "Auto", null).Choices!.SequenceEqual(["Auto", "Chrome", "Brave"]), "Browser choices lost");
         var oldCulture = CultureInfo.CurrentCulture;
         try
@@ -70,8 +71,8 @@ internal static class Program
             "Known subtitle languages are missing from track labels");
         Check(FlyleafTrackMenus.TrackLabel("Track 1", Language.Unknown, "Movie.srt", null) == "Track 1 · Unknown · Movie.srt",
             "External subtitle labels must start with the track number");
-        Check(FlyleafTrackMenus.TrackLabel("3", Language.Get(""), null, "ass") == "3 · Unknown · ass",
-            "Blank subtitle language metadata did not fall back to Unknown");
+        Check(FlyleafTrackMenus.TrackLabel("3", Language.Get(""), null, "ass") == "3 · 알 수 없음 · ass",
+            "Blank subtitle language metadata did not fall back to the localized unknown label");
         Check(FlyleafTrackMenus.TrackLabel("1", Language.Get("ell"), null, "aac") == "1 · Greek · aac",
             "Audio labels are missing recognized languages");
         Check(FlyleafTrackMenus.VideoTrackLabel("3", 1080, "h264", title: "Main") == "3 · 1080p · h264 · Main",
@@ -142,7 +143,7 @@ internal static class Program
         Check(new FlyleafSettingsPanel().Pages.Any(p => p.Id == "plugins" && p.IsAvailable != null), "Plugins category lacks its availability condition");
         var orderedSettings = new FlyleafSettingsPanel();
         orderedSettings.Pages.Insert(0, new("application", "Application", _ => new StackPanel()));
-        Check(orderedSettings.Pages.First().Id == "application" && orderedSettings.Pages.Last().Id == "keybindings" && orderedSettings.Pages.Last().Title == "Bindings", "Application/Bindings navigation order is wrong");
+        Check(orderedSettings.Pages.First().Id == "application" && orderedSettings.Pages.Last().Id == "keybindings" && orderedSettings.Pages.Last().Title == "단축키", "Application/Bindings navigation order is wrong");
         Check(!string.IsNullOrWhiteSpace(FlyleafSettingsBranding.LibraryVersion) && FlyleafSettingsBranding.Copyright == typeof(Player).Assembly.GetCustomAttribute<AssemblyCopyrightAttribute>()?.Copyright, "Settings branding is missing the core library metadata");
 
         var repository = new DirectoryInfo(AppContext.BaseDirectory);
@@ -337,40 +338,46 @@ internal static class Program
                 Check(request?.Action == expected, $"{label} did not request {expected}");
             }
 
-            Check(queue.CreateAddMenu().Items.Count == 2, "Queue Add menu offered folder import without application support");
+            void CheckImportActions(ItemsControl menu)
+            {
+                CheckAction(menu, "파일 추가…", FlyleafPlaylistAction.Add);
+                CheckAction(menu, "폴더 추가…", FlyleafPlaylistAction.AddFolder);
+                CheckAction(menu, "주소 추가…", FlyleafPlaylistAction.AddUrl);
+            }
+            void CheckQueueActions(ItemsControl menu)
+            {
+                CheckAction(menu, "새 재생목록", FlyleafPlaylistAction.New);
+                CheckAction(menu, "파일 열기…", FlyleafPlaylistAction.Open);
+                CheckAction(menu, "폴더 열기…", FlyleafPlaylistAction.OpenFolder);
+                CheckAction(menu, "주소 열기…", FlyleafPlaylistAction.OpenUrl);
+                CheckAction(menu, "저장", FlyleafPlaylistAction.Save);
+                CheckAction(menu, "다른 이름으로 저장…", FlyleafPlaylistAction.SaveAs);
+                CheckAction(menu, "내보내기…", FlyleafPlaylistAction.Export);
+            }
+            Check(!queue.CreateAddMenu().Items.OfType<MenuItem>().Any(item => Equals(item.Header, "폴더 추가…")),
+                "Queue Add menu offered folder import without application support");
             queueOwner.SupportsFolderImport = true;
             var addMenu = queue.CreateAddMenu();
-            CheckAction(addMenu, "Add files or playlists…", FlyleafPlaylistAction.Add);
-            CheckAction(addMenu, "Add folder…", FlyleafPlaylistAction.AddFolder);
-            CheckAction(addMenu, "Add URL…", FlyleafPlaylistAction.AddUrl);
-            RenderReview(addMenu, 210, 100, Path.Combine(directory, $"QueueAddMenu-{theme}.png"));
+            CheckImportActions(addMenu);
+            RenderReview(addMenu, 210, 170, Path.Combine(directory, $"QueueAddMenu-{theme}.png"));
             var queueList = Find<ListBox>(queue).Single();
             var contextMenu = queueList.ContextMenu;
             queue.PopulateQueueMenu();
-            CheckAction(contextMenu, "Add files or playlists…", FlyleafPlaylistAction.Add);
-            CheckAction(contextMenu, "Add folder…", FlyleafPlaylistAction.AddFolder);
-            CheckAction(contextMenu, "Add URL…", FlyleafPlaylistAction.AddUrl);
-            Check(MenuAction(MenuAction(contextMenu, "Sort queue"), "Name numeric (A–Z)").IsEnabled,
+            CheckImportActions(MenuAction(contextMenu, "추가"));
+            Check(MenuAction(MenuAction(contextMenu, "정렬"), "이름 숫자순 (A–Z)").IsEnabled,
                 "The Queue context menu lost its numeric sorting options");
-            var contextPlaylist = MenuAction(contextMenu, "Playlist");
-            CheckAction(contextPlaylist, "New queue", FlyleafPlaylistAction.New);
-            CheckAction(contextPlaylist, "Save playlist", FlyleafPlaylistAction.Save);
-            CheckAction(contextPlaylist, "Save playlist as…", FlyleafPlaylistAction.SaveAs);
-            CheckAction(contextPlaylist, "Export playlist…", FlyleafPlaylistAction.Export);
+            CheckQueueActions(MenuAction(contextMenu, "재생목록"));
 
-            var playlistMenu = queue.CreatePlaylistMenu();
-            CheckAction(playlistMenu, "New queue", FlyleafPlaylistAction.New);
-            CheckAction(playlistMenu, "Save playlist", FlyleafPlaylistAction.Save);
-            CheckAction(playlistMenu, "Save playlist as…", FlyleafPlaylistAction.SaveAs);
-            CheckAction(playlistMenu, "Export playlist…", FlyleafPlaylistAction.Export);
-            RenderReview(playlistMenu, 210, 145, Path.Combine(directory, $"QueuePlaylistMenu-{theme}.png"));
+            var playlistMenu = queue.CreateQueueMenu();
+            CheckQueueActions(playlistMenu);
+            RenderReview(playlistMenu, 210, 320, Path.Combine(directory, $"QueuePlaylistMenu-{theme}.png"));
             queueOwner.PlaylistActionsAvailable = false;
-            Check(queue.CreateAddMenu().Items.OfType<MenuItem>().Concat(queue.CreatePlaylistMenu().Items.OfType<MenuItem>())
+            Check(queue.CreateAddMenu().Items.OfType<MenuItem>().Concat(queue.CreateQueueMenu().Items.OfType<MenuItem>())
                 .All(item => !item.IsEnabled), "Queue menus allowed playlist operations while an operation was running");
             queueOwner.PlaylistActionsAvailable = true;
 
             var sortButton = (Button)queue.FindName("SortQueueButton");
-            Check(sortButton.IsEnabled && sortButton.Content is Viewbox && MenuAction(queue.CreateSortMenu(), "Name numeric (A–Z)").IsEnabled,
+            Check(sortButton.IsEnabled && sortButton.Content is Viewbox && MenuAction(queue.CreateSortMenu(), "이름 숫자순 (A–Z)").IsEnabled,
                 "The queue toolbar lost the numeric sort choice");
             var autoAdvance = (ToggleButton)queue.FindName("AutoAdvanceToggle");
             var repeat = (ToggleButton)queue.FindName("RepeatToggle");
@@ -381,11 +388,11 @@ internal static class Program
             Check(queueOwner.Queue.AutoAdvance && queueOwner.Queue.Repeat, "Repeat changed auto-play or failed to update");
             autoAdvance.SetCurrentValue(ToggleButton.IsCheckedProperty, false);
             queue.PopulateQueueMenu(embedded.Children[1]);
-            Check(MenuAction(contextMenu, "Play").InputGestureText == "Enter"
-                && !MenuAction(contextMenu, "Remove selected entries").IsEnabled,
+            Check(MenuAction(contextMenu, "재생").InputGestureText == "Enter"
+                && !MenuAction(contextMenu, "목록에서만 빼기").IsEnabled,
                 "The Queue context menu did not respect embedded item actions");
-            var contextAutoNext = MenuAction(contextMenu, "Auto-next");
-            var contextRepeat = MenuAction(contextMenu, "Repeat queue");
+            var contextAutoNext = MenuAction(contextMenu, "자동 다음 항목");
+            var contextRepeat = MenuAction(contextMenu, "재생목록 반복");
             Check(contextAutoNext.IsCheckable && !contextAutoNext.IsChecked && contextRepeat.IsCheckable && contextRepeat.IsChecked,
                 "The Queue context menu did not show current playback modes");
             contextAutoNext.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
@@ -404,19 +411,21 @@ internal static class Program
             queueList.SelectedItems.Add(other);
             queue.PopulateQueueMenu(other);
             RenderReview(contextMenu, 265, 360, Path.Combine(directory, $"QueueContextMenu-{theme}.png"));
-            var remove = MenuAction(contextMenu, "Remove selected entries");
-            Check(remove.IsEnabled && remove.InputGestureText == "Delete", "The Queue context menu omitted removal for selected sources");
+            var remove = MenuAction(contextMenu, "목록에서만 빼기");
+            Check(remove.IsEnabled && MenuAction(contextMenu, "선택 파일 삭제 (휴지통)").InputGestureText == "Delete",
+                "The Queue context menu did not distinguish removal from file deletion");
             remove.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             Check(!queueOwner.Queue.Sources.Contains(embedded) && !queueOwner.Queue.Sources.Contains(other),
                 "Queue context removal did not keep the multiple selection");
             var previousOrder = queueOwner.Queue.Sources.ToArray();
             queue.PopulateQueueMenu();
-            MenuAction(contextMenu, "Shuffle queue").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            MenuAction(contextMenu, "무작위 섞기").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             Check(!queueOwner.Queue.Sources.SequenceEqual(previousOrder), "Queue context shuffle did not reorder the queue");
             queueOwner.PlaylistActionRequested -= recordAction;
-            var standalonePlaylist = queue.CreatePlaylistMenu();
-            Check(standalonePlaylist.Items.Count == 1, "Standalone Queue offered app-managed playlist commands");
-            MenuAction(standalonePlaylist, "New queue").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            var standalonePlaylist = queue.CreateQueueMenu();
+            Check(!standalonePlaylist.Items.OfType<MenuItem>().Any(item => item.Header is "폴더 열기…" or "저장" or "다른 이름으로 저장…" or "내보내기…"),
+                "Standalone Queue offered app-managed playlist commands");
+            MenuAction(standalonePlaylist, "새 재생목록").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             Check(queueOwner.Queue.Sources.Count == 0, "New queue could not clear a standalone Queue");
             var prompt = new FlyleafInputDialog("Add URL", "Media or playlist URL", "Add");
             FlyleafThemeManager.Apply(prompt.Resources, theme == "Dark" ? FlyleafTheme.Dark : FlyleafTheme.Light);
@@ -629,7 +638,13 @@ internal static class Program
         Check(existing.Action == KeyBindingAction.VolumeUp && occupied.Get("control.subtitles.up").Key == Key.None && occupied.Get("control.subtitles.down").Key == Key.Down, "Control defaults overwrote an occupied application/library gesture");
         var loaded = new KeysConfig(); loaded.LoadDefault();
         FlyleafControlKeybindings.Attach(loaded, _ => { }, addDefaultGestures: false);
-        Check(loaded.Keys.Where(b => FlyleafME.ControlKeybindingDefaults.ContainsKey(b.ActionName ?? "")).Count(b => b.Key == Key.None) == FlyleafME.ControlKeybindingDefaults.Count - 3, "Loaded configurations received unsolicited active default gestures");
+        foreach (var (id, gesture) in FlyleafME.ControlKeybindingDefaults)
+        {
+            bool active = id is "control.navigation.previous" or "control.navigation.next" or
+                "control.queue.autoAdvance" or "control.queue.search" or "control.playbackBar.pin";
+            Check(active ? FlyleafShortcutGesture.From(loaded.Get(id)) == gesture : loaded.Get(id).Key == Key.None,
+                $"Unexpected shortcut after loading configuration: {id}");
+        }
         Check(keys.Get("control.navigation.previous").Ctrl && keys.Get("control.navigation.previous").Key == Key.Up && keys.Get("control.navigation.next").Key == Key.Down && !keys.Keys.Any(b => b.Action is KeyBindingAction.OpenPrevItem or KeyBindingAction.OpenNextItem), "Legacy navigation gestures did not transfer to control ownership");
         Check(keys.Get("control.navigation.previousPage").Key == Key.PageUp && keys.Get("control.navigation.nextPage").Ctrl && keys.Get("control.navigation.nextPage").IsKeyUp, "Large-step navigation defaults are wrong");
         var f5 = keys.Get("control.queue.autoAdvance");
@@ -710,9 +725,9 @@ internal static class Program
         Check(extensions.Length == extensions.Distinct(StringComparer.OrdinalIgnoreCase).Count() &&
             extensions.Contains(".fpls") && extensions.Contains(".webp"), "File association groups have duplicate or missing extensions");
 
-        var images = FileAssociations.Groups.Single(group => group.Label == "Images & animations").Extensions;
+        var images = FileAssociations.Groups.Single(group => group.Label == "이미지 및 애니메이션").Extensions;
         Check(new[] { ".exr", ".dpx", ".ras", ".jp2" }.All(images.Contains) &&
-            FileAssociations.Groups.Single(group => group.Label == "Audio").Extensions.Contains(".ogg"),
+            FileAssociations.Groups.Single(group => group.Label == "오디오").Extensions.Contains(".ogg"),
             "File associations assigned a shared extension to the wrong category");
         Check(MediaExtensions.IsImagePath("Frame.DPX") && !MediaExtensions.IsImagePath("Frame.dpx.txt"),
             "Image recognition failed to match the final extension case-insensitively");
@@ -1219,7 +1234,7 @@ internal static class Program
         });
         Check(delay == 2500000 && error.Visibility == Visibility.Collapsed, "Leaving the field failed to apply a valid delay");
 
-        var plus = row.Children.OfType<Button>().Single(button => Equals(button.ToolTip, "Increase audio delay by one step"));
+        var plus = row.Children.OfType<Button>().Single(button => Equals(button.ToolTip, "오디오 싱크 한 단계 늘리기"));
         plus.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Check(delay == 3000000 && value.Text == "300", "The step button did not use the manually entered delay");
     }
@@ -1236,12 +1251,12 @@ internal static class Program
         FlyleafThemeManager.Apply(scene.Resources, theme == "Dark" ? FlyleafTheme.Dark : FlyleafTheme.Light);
         RenderReview(scene, 560, 470, Path.Combine(directory, $"Audio-Subtitles-{theme}.png"));
 
-        foreach (var (panel, stream) in new[] { (audioPanel, "audio"), (subtitlePanel, "subtitle") })
+        foreach (var (panel, stream) in new[] { (audioPanel, "오디오"), (subtitlePanel, "자막") })
         {
-            var decrease = Find<Button>(panel).Single(button => Equals(button.ToolTip, $"Decrease {stream} delay by one step"));
-            var increase = Find<Button>(panel).Single(button => Equals(button.ToolTip, $"Increase {stream} delay by one step"));
-            var reset = Find<Button>(panel).Single(button => Equals(button.ToolTip, $"Reset {stream} delay"));
-            var value = Find<TextBox>(panel).Single(input => Equals(input.ToolTip, $"Enter {stream} delay in milliseconds and press Enter"));
+            var decrease = Find<Button>(panel).Single(button => Equals(button.ToolTip, $"{stream} 싱크 한 단계 줄이기"));
+            var increase = Find<Button>(panel).Single(button => Equals(button.ToolTip, $"{stream} 싱크 한 단계 늘리기"));
+            var reset = Find<Button>(panel).Single(button => Equals(button.ToolTip, $"{stream} 싱크 초기화"));
+            var value = Find<TextBox>(panel).Single(input => Equals(input.ToolTip, $"{stream} 싱크를 밀리초 단위로 입력하고 Enter를 누르세요"));
             double center = decrease.TranslatePoint(new Point(0, decrease.ActualHeight / 2), panel).Y;
             Check(!value.IsReadOnly && value.Text == "0" &&
                 center == increase.TranslatePoint(new Point(0, increase.ActualHeight / 2), panel).Y &&
@@ -1250,7 +1265,7 @@ internal static class Program
                 $"{stream} delay controls and editable value are not on one line");
         }
 
-        Check(Find<TextBlock>(audio.Children[^1]).Any(text => text.Text == "Volume"), "Volume is not the last Audio section");
+        Check(Find<TextBlock>(audio.Children[^1]).Any(text => text.Text == "볼륨"), "Volume is not the last Audio section");
     }
 
     static void CheckLogOutputRollback()
@@ -1463,38 +1478,37 @@ internal static class Program
                 && created.Presentation.Subtitles.FontSize == 51,
                 "New profiles share mutable presentation settings with Factory defaults");
 
+            // Schema 1 used the same consolidated document, with older demuxer defaults.
+            var legacy = JsonNode.Parse(File.ReadAllText(path))!;
+            legacy["SchemaVersion"] = 1;
+            var selected = legacy["Profiles"]!["Profiles"]!.AsArray().Single(p => p!["Id"]!.GetValue<Guid>() == cinemaId)!;
+            var demuxer = selected["Configuration"]!["Demuxer"]!.AsObject();
+            demuxer["AudioFormatOpt"] = new JsonObject { ["user_agent"] = "custom" };
+            demuxer.Remove("SubtitlesFormatOpt");
+            File.WriteAllText(path, legacy.ToJsonString());
+            var imported = Load();
+            var importedSession = imported.Profiles.Open();
+            var migrated = imported.Profiles.Current.Profiles.Single(p => p.Id == cinemaId).Configuration["Demuxer"]!;
+            Check(imported.LoadError == null && importedSession.Id == cinemaId && imported.Application.Window.Left == -130
+                && importedSession.Presentation.Subtitles.FontSize == 37 && importedSession.Player.Demuxer.FormatOpt["after-reset"] == "edited",
+                "Schema 1 migration lost application, presentation or player settings");
+            Check((string?)migrated["AudioFormatOpt"]!["user_agent"] == "custom"
+                && (string?)migrated["AudioFormatOpt"]!["reconnect"] == "1"
+                && (string?)migrated["SubtitlesFormatOpt"]!["reconnect"] == "1",
+                "Schema 1 migration did not merge demuxer defaults with custom options");
+            Check(imported.Save() && JsonNode.Parse(File.ReadAllText(path))!["SchemaVersion"]!.GetValue<int>() == 2
+                && !Load().Save(), "The migrated config was not saved exactly once as schema 2");
+
             File.WriteAllText(path, "{invalid configuration JSON");
             var damaged = Load();
             Check(damaged.LoadError != null && !damaged.Save() && File.ReadAllText(path) == "{invalid configuration JSON",
                 "An invalid configuration was overwritten");
-            File.Delete(path);
-
-            var legacyApp = new Flyleaf.AppConfig();
-            legacyApp.Window.Width = 1234;
-            File.WriteAllText(Path.Combine(directory, "SuPlayer.AppConfig.json"), legacyApp.Serialize());
-            var legacyUI = new FlyleafUIConfig();
-            legacyUI.Subtitles.FontSize = 43;
-            File.WriteAllText(Path.Combine(directory, "SuPlayer.UIConfig.json"), FlyleafUIConfigSerializer.Serialize(legacyUI));
-            var legacyPlayer = Defaults();
-            legacyPlayer.Playback.SeekOffset = 777;
-            var legacy = new Flyleaf.PlayerProfiles.LegacyDocument(1, cinemaId,
-                [new(cinemaId, "Default", System.Text.Json.Nodes.JsonNode.Parse(legacyPlayer.Serialize())!.AsObject())]);
-            File.WriteAllText(Path.Combine(directory, "SuPlayer.PlayerProfiles.json"), System.Text.Json.JsonSerializer.Serialize(legacy));
-            var imported = Load();
-            var importedSession = imported.Profiles.Open();
-            Check(imported.LoadError == null && importedSession.Id == cinemaId && importedSession.Player.Playback.SeekOffset == 777
-                && importedSession.Presentation.Subtitles.FontSize == 43 && imported.Application.Window.Width == 1234
-                && !File.Exists(path) && imported.Save(), "Legacy files failed to migrate into the consolidated config");
         }
         finally
         {
             enginePlugins.SetValue(null, previousPlugins);
             coreDispatcher.SetValue(null, previousDispatcher);
-            foreach (var name in new[] { "Config", "AppConfig", "UIConfig", "PlayerProfiles" })
-            {
-                var file = Path.Combine(directory, $"Flyleaf.{name}.json");
-                if (File.Exists(file)) File.Delete(file);
-            }
+            File.Delete(path);
             if (Directory.Exists(directory)) Directory.Delete(directory);
         }
     }
@@ -1579,37 +1593,38 @@ internal static class Program
         var general = (ContextMenu)typeof(FlyleafME).GetMethod("BuildContextMenu", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(first, null)!;
         MenuItem Menu(ItemsControl parent, string title) => parent.Items.OfType<MenuItem>().Single(item => Equals(item.Header, title));
         IEnumerable<string> Headers(ItemsControl parent) => parent.Items.OfType<MenuItem>().Select(item => (string)item.Header);
-        var input = Menu(general, "Input");
-        var playback = Menu(general, "Playback");
-        Check(Menu(input, "Open media…").IsEnabled && !Menu(playback, "Speed").IsEnabled,
+        var input = Menu(general, "입력");
+        var playback = Menu(general, "재생");
+        Check(Menu(input, "파일 열기…").IsEnabled && !Menu(playback, "재생 속도").IsEnabled,
             "General menu lost its Open action or enabled speeds without playable media");
-        Check(Headers(general).SequenceEqual(["Input", "Queue", "Playback", "Video", "Audio", "Subtitles", "Media information", "Fullscreen", "Settings…"]),
+        Check(Headers(general).SequenceEqual(["입력", "재생목록", "재생", "영상", "오디오", "자막", "미디어 정보", "전체 화면", "설정…"]),
             "General menu groups are out of order");
-        Check(Headers(playback).SequenceEqual(["Speed", "Chapters", "Frame stepping", "Open playback panel…"]),
+        Check(Headers(playback).SequenceEqual(["재생 속도", "챕터", "프레임 단위 이동", "패널 열기…"]),
             "Playback menu still contains transport shortcuts or has misplaced actions");
-        var queue = Menu(general, "Queue");
-        Check(!Headers(queue).Contains("Add folder…"), "An application without folder import exposed the action");
+        var queue = Menu(general, "재생목록");
+        Check(!Headers(Menu(queue, "추가")).Contains("폴더 추가…"), "An application without folder import exposed the action");
         first.SupportsFolderImport = true;
         var folderMenu = (ContextMenu)typeof(FlyleafME).GetMethod("BuildContextMenu", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(first, null)!;
-        Menu(Menu(folderMenu, "Queue"), "Add folder…").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Menu(Menu(Menu(folderMenu, "재생목록"), "추가"), "폴더 추가…").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         Check(requested == FlyleafPlaylistAction.AddFolder, "The folder action did not reach the application");
 
         bar.MediaElement = first;
         var buildMore = typeof(FlyleafPlaybackBar).GetMethod("BuildMoreMenu", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var moreWithFolder = (ContextMenu)buildMore.Invoke(bar, [new Button()])!;
         requested = null;
-        Menu(moreWithFolder, "Add folder…").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Menu(moreWithFolder, "폴더 추가…").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         Check(requested == FlyleafPlaylistAction.AddFolder, "The playback bar's More menu did not offer folder import");
-        var document = Menu(queue, "Playlist document");
-        Check(Headers(document).SequenceEqual(["New queue", "Save playlist", "Save playlist as…", "Export playlist…"]),
+        var document = new ContextMenu();
+        first.AddQueueMenuItems(document);
+        Check(Headers(document).SequenceEqual(["새 재생목록", "파일 열기…", "폴더 열기…", "주소 열기…", "디스크 열기…", "붙여넣기", "저장", "다른 이름으로 저장…", "내보내기…"]),
             "Queue document actions are split up");
-        Menu(document, "Save playlist").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Menu(document, "저장").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         Check(requested == FlyleafPlaylistAction.Save, "Moving the save command lost its playlist action");
 
         bar.MediaElement = second;
         var more = (ContextMenu)buildMore.Invoke(bar, [new Button()])!;
-        Check(more.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "Panels")).Items.Count == 6
-            && more.Items.OfType<MenuItem>().Any(item => Equals(item.Header, "General menu…")),
+        Check(more.Items.OfType<MenuItem>().Single(item => Equals(item.Header, "패널")).Items.Count == 6
+            && more.Items.OfType<MenuItem>().Any(item => Equals(item.Header, "전체 메뉴…")),
             "More menu did not group the registered panels or expose the general menu");
     }
 
@@ -2135,15 +2150,15 @@ internal static class Program
             typeof(FlyleafQueue).GetMethod("NotifyNavigation", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(positionQueue, null);
             Check(first.ItemNumber == 1 && group.IndexText == "2–4" && group.Children[1].ItemNumber == 3 && last.ItemNumber == 5,
                 "Row indexes do not match the flattened footer order");
-            Check(positionQueue.ItemCountText == "5 items", "Queue without an active item reported a misleading current position");
+            Check(positionQueue.ItemCountText == "5개 항목", "Queue without an active item reported a misleading current position");
             typeof(FlyleafQueue).GetField("currentSource", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(positionQueue, group);
             typeof(FlyleafQueue).GetField("navigationChild", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(positionQueue, group.Children[1]);
-            Check(positionQueue.CurrentItemNumber == 3 && positionQueue.ItemCountText == "3 / 5 items", "Queue position double-counted an embedded parent");
+            Check(positionQueue.CurrentItemNumber == 3 && positionQueue.ItemCountText == "3 / 5개 항목", "Queue position double-counted an embedded parent");
             positionQueue.MoveBefore([last], first);
-            Check(positionQueue.ItemCountText == "4 / 5 items", "Queue position did not follow visible reorder");
+            Check(positionQueue.ItemCountText == "4 / 5개 항목", "Queue position did not follow visible reorder");
             Check(last.ItemNumber == 1 && group.Children[1].ItemNumber == 4, "Queue row indexes did not update after reordering");
             positionQueue.Clear();
-            Check(positionQueue.CurrentItemNumber == 0 && positionQueue.ItemCountText == "0 items", "Clearing queue retained a current-item number");
+            Check(positionQueue.CurrentItemNumber == 0 && positionQueue.ItemCountText == "0개 항목", "Clearing queue retained a current-item number");
         }
         var slide = new FlyleafQueueProgression();
         bool Step(double ms, Status status = Status.Playing, long duration = 0, long clock = 0,

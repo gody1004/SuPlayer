@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 using Flyleaf.FFmpeg;
+using FlyleafLib.MediaFramework.MediaDemuxer;
 using static Flyleaf.FFmpeg.Raw;
 
 namespace Flyleaf.SuAi;
@@ -16,6 +17,7 @@ public sealed unsafe class AudioExtractor : IDisposable
 {
     public const int Rate = 16000;
 
+    readonly CustomIOContext input = new();
     AVFormatContext* fmt;
     AVCodecContext* codec;
     SwrContext* swr;
@@ -39,11 +41,14 @@ public sealed unsafe class AudioExtractor : IDisposable
     void OpenInternal(string path)
     {
         var bytes = Encoding.UTF8.GetBytes(path + "\0");
-        AVFormatContext* f = null;
+        fmt = avformat_alloc_context();
+        if (fmt == null) throw new OutOfMemoryException();
+        input.InitializeFile(fmt, path);
+        AVFormatContext* f = fmt;
         int ret;
         fixed (byte* p = bytes) ret = avformat_open_input(&f, p, null, null);
-        if (ret < 0) throw new InvalidOperationException("영상을 열 수 없어요 (" + ret + ")");
         fmt = f;
+        if (ret < 0) throw new InvalidOperationException("영상을 열 수 없어요 (" + ret + ")");
         if (avformat_find_stream_info(fmt, null) < 0) throw new InvalidOperationException("영상 정보를 읽을 수 없어요");
 
         AVCodec* dec = null;
@@ -156,5 +161,6 @@ public sealed unsafe class AudioExtractor : IDisposable
         if (swr != null) { var s = swr; swr_free(&s); swr = null; }
         if (codec != null) { var c = codec; avcodec_free_context(&c); codec = null; }
         if (fmt != null) { var f = fmt; avformat_close_input(&f); fmt = null; }
+        input.Dispose();
     }
 }

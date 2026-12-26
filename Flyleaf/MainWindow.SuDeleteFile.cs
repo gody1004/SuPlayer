@@ -5,7 +5,7 @@ using Flyleaf.Controls.WPF;
 
 namespace Flyleaf;
 
-// Su플레이어: 보던 중 Del → 확인 창(Enter = 삭제) → 다음 항목으로 넘기고 파일을 휴지통으로 삭제
+// Su플레이어: 보던 중 Del → 확인 창 → 휴지통 이동 후 다음 항목으로 넘김
 public partial class MainWindow
 {
     bool deletingFile;
@@ -30,11 +30,16 @@ public partial class MainWindow
                 "파일 삭제", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.Yes);
             if (answer != MessageBoxResult.Yes) return;
 
-            // 파일을 열고 있으면 지울 수 없으므로 먼저 목록에서 빼서 다음 항목으로 넘기거나 재생을 멈춤
-            if (source != null && queue.Sources.Contains(source)) queue.Remove(source);
-            else Player.Stop();
-
             var error = await FlyleafFileDelete.SendToRecycleBinWithSubtitlesAsync(path!);
+            if (playlistDisposed) return;
+            // 삭제가 실패하면 재생과 목록을 유지한다. 자막만 남은 경우 영상은 이미 지워졌다.
+            if (error == null || !File.Exists(path))
+            {
+                if (source != null) queue.Remove(source);
+                else if (queue.CurrentSource == null && Player.Playlist.Url == path) Player.Stop();
+            }
+            else if (aiBlocked == path) aiBlocked = null;
+
             if (error == null) MediaElement.ShowOSD($"휴지통으로 삭제함: {name}");
             else MessageBox.Show(this, $"파일을 삭제하지 못했습니다.\n\n{name}\n\n{error}", "파일 삭제", MessageBoxButton.OK, MessageBoxImage.Error);
         }

@@ -16,6 +16,7 @@
     <Compile Include="../../Flyleaf/FolderQueueImport.cs" Link="FolderQueueImport.cs" />
     <Compile Include="../../Flyleaf/FolderImportDialog.cs" Link="FolderImportDialog.cs" />
     <Compile Include="../../Flyleaf/ExplorerFolderOrder.cs" Link="ExplorerFolderOrder.cs" />
+    <Compile Include="../../Flyleaf/ExplorerOpen.cs" Link="ExplorerOpen.cs" />
     <Compile Include="../../Flyleaf/FileAssociations.cs" Link="FileAssociations.cs" />
     <Compile Include="../../Flyleaf/FlyleafPlaylistDocument.cs" Link="FlyleafPlaylistDocument.cs" />
     <ProjectReference Include="../../FlyleafME/FlyleafME.csproj" />

@@ -462,6 +462,17 @@ public unsafe partial class Demuxer : RunThreadBase
                     inFmt->priv_class->category.HasFlag(AVClassCategory.DeviceVideoOutput)
                     );
 
+            // Preserve the filename for probing, sidecars and relative playlist entries.
+            if (stream == null && !isDevice && !string.IsNullOrEmpty(url))
+            {
+                string path = url;
+                if (url.StartsWith("file://", StringComparison.OrdinalIgnoreCase) &&
+                    Uri.TryCreate(url, UriKind.Absolute, out var fileUri) && fileUri.IsFile)
+                    path = fileUri.LocalPath;
+                if (!path.Contains("://", StringComparison.Ordinal) && File.Exists(path))
+                    CustomIOContext.InitializeFile(fmtCtx, path);
+            }
+
             // Open Format Context
             allowReadInterrupts = true; // allow Open interrupts always
             Interrupter.OpenRequest();
